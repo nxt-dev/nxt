@@ -1046,6 +1046,9 @@ def engine_in_use():
         if os.environ.get(native.NO_NATIVE_ENV_VAR, '').strip() not in (
                 '', '0'):
             return 'python ({}=1)'.format(native.NO_NATIVE_ENV_VAR)
+        if native.load_error:
+            return 'python (the native build did not load: {})'.format(
+                native.load_error)
         return 'python (no native build here)'
     if getattr(native.lib, 'VERSION', 0) != NATIVE_VERSION:
         return 'python (the native build is another version)'

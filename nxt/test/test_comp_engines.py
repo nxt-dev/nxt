@@ -211,6 +211,28 @@ class EngineInUse(unittest.TestCase):
         native.lib = None
         self.assertTrue(comp_plan.engine_in_use().startswith('python ('))
 
+    def test_a_build_that_will_not_load_says_why(self):
+        from unittest import mock
+        from nxt import comp_plan
+        os.environ.pop('NXT_COMP_ENGINE', None)
+        tag = native.platform_tag()
+        if not tag:
+            self.skipTest('nxt has no build for this OS')
+        folder = tempfile.mkdtemp(prefix='nxt_bin_')
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        os.makedirs(os.path.join(folder, tag))
+        name = native.MODULE_NAME + ('.pyd' if sys.platform == 'win32'
+                                     else '.so')
+        with open(os.path.join(folder, tag, name), 'w') as broken:
+            broken.write('not a module')
+        self.addCleanup(setattr, native, 'load_error', native.load_error)
+        with mock.patch.object(native, 'BIN_DIR', folder),                 mock.patch.dict(os.environ, {native.NO_NATIVE_ENV_VAR: ''}):
+            native.lib = native._load()
+            self.assertIsNone(native.lib)
+            said = comp_plan.engine_in_use()
+        self.assertTrue(said.startswith(
+            'python (the native build did not load: '), said)
+
     @unittest.skipUnless(has_native_comp(), 'no native build here')
     def test_native_by_default(self):
         from nxt import comp_plan

@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 NO_NATIVE_ENV_VAR = 'NXT_NO_NATIVE'
 MODULE_NAME = '_nxt_native'
 BIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_bin')
+#: Why the build for this OS did not load, or None, for nxt --version.
+load_error = None
 
 
 def platform_tag():
@@ -45,6 +47,7 @@ def platform_tag():
 
 
 def _load():
+    global load_error
     if os.environ.get(NO_NATIVE_ENV_VAR, '').strip() not in ('', '0'):
         return None
     tag = platform_tag()
@@ -65,6 +68,7 @@ def _load():
         # A build for another OS version or a damaged file. The Python
         # code does the same work.
         logger.debug('Not using native speedups: {}'.format(err))
+        load_error = str(err) or type(err).__name__
         return None
     return module
 
