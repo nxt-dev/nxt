@@ -318,7 +318,12 @@ class Stage:
                 continue
             deep_sub_layer_data["parent_layer"] = new_sublayer
             self.new_sublayer(deep_sub_layer_data, idx=idx + 1)
-        else:
+        # A layer with no file yet is made one. A layer read from its file
+        # is left alone: saving it again rewrote it and every file it
+        # references each time one was referenced, files no one had
+        # changed, sometimes in another order.
+        real_path = new_sublayer.real_path
+        if not (real_path and os.path.isfile(real_path)):
             new_sublayer.save()
         for idx, sub_layer in enumerate(self._sub_layers):
             sub_layer._layer_idx = idx
