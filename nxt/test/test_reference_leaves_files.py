@@ -50,9 +50,12 @@ class ReferenceLeavesFiles(unittest.TestCase):
         layer_data = nxt_io.load_file_data(
             os.path.join(self.folder, 'mid.nxt'))
         stage.new_sublayer(layer_data=layer_data, idx=0)
-        paths = [os.path.normpath(layer.real_path) for layer in
-                 stage._sub_layers if layer.real_path]
-        self.assertIn(os.path.join(self.folder, 'leaf.nxt'), paths)
+        # The same file, however its path is spelled: a temp folder can
+        # be a short name on Windows, or behind a link on macOS.
+        leaf = os.path.join(self.folder, 'leaf.nxt')
+        self.assertTrue(any(os.path.samefile(layer.real_path, leaf)
+                            for layer in stage._sub_layers
+                            if layer.real_path))
         self.assertEqual(before, self.contents())
 
     def test_a_layer_with_no_file_yet_is_made_one(self):
