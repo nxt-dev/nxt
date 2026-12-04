@@ -75,10 +75,10 @@ jobs:
           sparse-checkout: build
 
 
-      - name: Install Python 3.10
+      - name: Install Python 3.11 (nxt_editor needs 3.11 or newer)
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: Ensure PIP
         run: python -m ensurepip --upgrade
