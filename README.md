@@ -3,20 +3,16 @@
 [![Release](https://github.com/nxt-dev/nxt/actions/workflows/release.yml/badge.svg?branch=release)](https://github.com/nxt-dev/nxt/actions/workflows/release.yml)
 [![Unittests](https://github.com/nxt-dev/nxt/actions/workflows/unittests.yml/badge.svg?branch=dev)](https://github.com/nxt-dev/nxt/actions/workflows/unittests.yml?query=branch%3Adev)
 
-[![Version](https://img.shields.io/badge/version-0.21.2-green?logo=rocket&logoColor=green)](https://github.com/nxt-dev/nxt/releases/latest)
+[![Version](https://img.shields.io/badge/version-0.23.0-green?logo=rocket&logoColor=green)](https://github.com/nxt-dev/nxt/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)&nbsp;&nbsp;
 ![Linux](https://img.shields.io/badge/Linux-FCC624?style=flat&logo=linux&logoColor=black)
 ![macOS](https://img.shields.io/badge/macOS-000000?style=flat&logo=apple&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat)
 
-![Python37](https://img.shields.io/badge/python-3.7-3776AB.svg?logo=python&logoColor=3776AB)
-![Python38](https://img.shields.io/badge/python-3.8-3776AB.svg?logo=python&logoColor=3776AB)
-![Python39](https://img.shields.io/badge/python-3.9-3776AB.svg?logo=python&logoColor=3776AB)
 ![Python310](https://img.shields.io/badge/python-3.10-3776AB.svg?logo=python&logoColor=3776AB)
 ![Python311](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=3776AB)
 ![Python312](https://img.shields.io/badge/python-3.12-3776AB.svg?logo=python&logoColor=3776AB)
 ![Python313](https://img.shields.io/badge/python-3.13-3776AB.svg?logo=python&logoColor=3776AB)
-![Python314](https://img.shields.io/badge/python-3.14-3776AB.svg?logo=python&logoColor=3776AB)
 
 # NXT Python Core
 
@@ -36,7 +32,7 @@ Only clone this repo if you're contributing to the NXT codebase.
 
 #### Requirements
 
-- Python [3.7](https://www.python.org/downloads/release/python-370/) to [3.14](https://www.python.org/downloads/release/python-3140/)
+- Python [3.10](https://www.python.org/downloads/release/python-3100/) to [3.13](https://www.python.org/downloads/release/python-3130/)
 - We strongly recommend using a Python [virtual environment](https://docs.python.org/3/library/venv.html)
 
 *[Requirements for contributors](CONTRIBUTING.md#python-environment)*  
@@ -57,6 +53,38 @@ nxt.execute_graph('path/to/graph.nxt')
 
 **Update:**  
 `pip install -U nxt-core`
+
+### The faster comp engine
+
+nxt composites graphs with a compiled module written in Rust, two to three
+times faster on big graphs, and finds tokens with it too. It leaves exactly
+what nxt's Python code does, so it changes speed and nothing else. It is on
+by default, and there is nothing to set up:
+
+- `pip install nxt-core` and the Maya, Blender and Unreal zips carry it for
+  Windows (x86_64), macOS (Intel and Apple silicon) and Linux (x86_64 and
+  ARM64), for Python 3.10 to 3.13.
+- An install from git builds it for your machine when
+  [Rust](https://rustup.rs) is installed. Without Rust nxt installs and runs
+  on its Python code.
+- In a checkout, build it with `python native/build.py`, and again after
+  pulling changes to `native/`. [CONTRIBUTING.md](CONTRIBUTING.md#the-faster-comp-engine-in-a-checkout)
+  has the steps for each OS, and how to change it.
+
+`nxt --version` says which engine composites: `Comp native`, or
+`Comp python` and why.
+
+Wherever the module can't help, nxt uses its Python code instead, with the
+same result:
+
+- There is no build for the platform, it doesn't load, or it is from
+  another version of nxt.
+- It fails while working. nxt logs a warning once and uses the Python code
+  for the rest of the session.
+- A comp it doesn't do yet, such as a graph that has never been saved.
+
+To turn it off, set `NXT_COMP_ENGINE=python` for compositing, or
+`NXT_NO_NATIVE=1` for everything the module does.
 
 <br>
 

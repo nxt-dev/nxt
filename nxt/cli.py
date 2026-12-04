@@ -78,6 +78,9 @@ def get_version():
         version_str = 'API {av} | Editor {ev} |  Graph {gv}'
     else:
         version_str = 'API {av} | Graph {gv}'
+    # Which comp engine runs here, see comp_plan.
+    from nxt import comp_plan
+    version_str += ' | Comp {}'.format(comp_plan.engine_in_use())
     return version_str.format(av=api_v, ev=editor_v, gv=graph_v)
 
 
@@ -123,7 +126,7 @@ def execute(args):
         if not os.path.isfile(param_path):
             msg = 'Single parameter passed, expected it to be valid parameters file. However, "{}" does not exist'.format(param_path)
             raise IOError(msg)
-        with open(param_path, 'r') as fp:
+        with open(param_path, 'r', encoding='utf-8-sig') as fp:
             parameters = json.load(fp)
     elif param_arg_count % 2 != 0:
         raise Exception('Invalid parameters supplied, must be 1 file path or '

@@ -1,5 +1,6 @@
 # Built-in
 import copy
+import gc
 import logging
 import os
 import re
@@ -31,6 +32,7 @@ from .nxt_node import (
     META_ATTRS,
     INTERNAL_ATTRS,
 )
+from . import comp_plan
 from .nxt_layer import (
     SpecLayer,
     CompLayer,
@@ -316,7 +318,12 @@ class Stage:
                 continue
             deep_sub_layer_data["parent_layer"] = new_sublayer
             self.new_sublayer(deep_sub_layer_data, idx=idx + 1)
-        else:
+        # A layer with no file yet is made one. A layer read from its file
+        # is left alone: saving it again rewrote it and every file it
+        # references each time one was referenced, files no one had
+        # changed, sometimes in another order.
+        real_path = new_sublayer.real_path
+        if not (real_path and os.path.isfile(real_path)):
             new_sublayer.save()
         for idx, sub_layer in enumerate(self._sub_layers):
             sub_layer._layer_idx = idx
@@ -655,7 +662,7 @@ class Stage:
     @staticmethod
     def legalize_name(name):
         r"""Returns given `name` without leading numeral, and matching
-        `\w` regex: (a-z, A-Z, 0-9, _)
+        `\w` regex: letters and digits in any language, and _.
         Replaces illegal characters with underscore.
         """
         if name[0].isdigit():
@@ -1381,7 +1388,8 @@ class Stage:
 
         return dirty_nodes, deleted
 
-    def parent_nodes(self, nodes, parent_path, layer, check_names=True):
+    def parent_nodes(self, nodes, parent_path, layer, check_names=True,
+                     comp_layer=None):
         """Make the given parent path the parent of all the given nodes.
         :param nodes: Nodes that will become children of the parent.
         :type nodes: list | [tree.CompTreeNode]
@@ -1389,6 +1397,12 @@ class Stage:
         :type parent_path: comptree.CompTreeNode
         :param layer: Layer object
         :type layer: SpecLayer
+        :param comp_layer: a comp of every layer as they are now, which a
+            caller that keeps one up to date can give: the first node's new
+            name is checked against it, rather than a new comp of the
+            stage. Each node after the first is checked against a new comp,
+            which has the nodes moved before it where they went.
+        :type comp_layer: CompLayer
         :return: Dictionary of the changed children paths in the format
         {<old path> : <new path>}
         :rtype: dict
@@ -1415,7 +1429,7 @@ class Stage:
         if not parent_path_is_str:
             logger.error("Invalid parent path {}".format(parent_path))
             return result_paths
-        for node in nodes:
+        for i, node in enumerate(nodes):
             old_path = layer.get_node_path(node)
             node_parent_path = getattr(node, INTERNAL_ATTRS.PARENT_PATH)
             name = getattr(node, INTERNAL_ATTRS.NAME)
@@ -1440,8 +1454,11 @@ class Stage:
                             co.remove(child_name)
             new_parent_node = layer.lookup(parent_path)
             if check_names:
+                names_in = layer
+                if i == 0 and comp_layer is not None:
+                    names_in = comp_layer
                 new_name = self.get_unique_node_name(
-                    name=name, layer=layer, parent_path=parent_path
+                    name=name, layer=names_in, parent_path=parent_path
                 )
                 setattr(node, INTERNAL_ATTRS.NAME, new_name)
             else:
@@ -1509,6 +1526,52 @@ class Stage:
             idx += 1
         return result_paths
 
+    def retarget_instance_paths(self, moved_paths, layer):
+        """Updates the instance paths in the given layer after nodes moved,
+        say from `parent_nodes`, so they keep pointing at the same nodes.
+        An instance of a moved node or of one of its descendants follows
+        it, and a relative instance path on a node that moved without its
+        source is rewritten so it still lands there. Relative paths stay
+        relative, absolute ones stay absolute.
+        :param moved_paths: Dict of {old node path: new node path}, as
+        returned by `parent_nodes`. Descendants are understood to have moved
+        with them.
+        :param layer: SpecLayer the nodes moved in, its instance paths are
+        the ones updated
+        :return: List of tuples (node_path, INTERNAL_ATTRS.INSTANCE_PATH,
+        old_value, new_value), node paths being where the nodes are now.
+        Undo with `apply_attr_ref_changes(changes, layer, revert=True)`
+        before moving the nodes back.
+        """
+        def move(path, moves):
+            for old, new in moves:
+                if path == old or nxt_path.is_ancestor(path, old):
+                    return nxt_path.replace_ancestor(path, old, new)
+            return path
+
+        forward = list(moved_paths.items())
+        backward = [(new, old) for old, new in forward]
+        _expand = nxt_path.expand_relative_node_path
+        changes = []
+        returns = layer.RETURNS.NodeTable
+        for node_path, node in layer.descendants(return_type=returns):
+            inst_path, has = get_opinion(node, INTERNAL_ATTRS.INSTANCE_PATH)
+            if not has or not inst_path or inst_path == nxt_path.WORLD:
+                continue
+            old_node_path = move(node_path, backward)
+            target = move(_expand(inst_path, old_node_path), forward)
+            if _expand(inst_path, node_path) == target:
+                continue
+            if inst_path.startswith(nxt_path.NODE_SEP):
+                new_inst_path = target
+            else:
+                new_inst_path = nxt_path.relative_node_path(target,
+                                                            node_path)
+            setattr(node, INTERNAL_ATTRS.INSTANCE_PATH, new_inst_path)
+            changes += [(node_path, INTERNAL_ATTRS.INSTANCE_PATH, inst_path,
+                         new_inst_path)]
+        return changes
+
     def add_node_attr(self, node, attr, attr_data, layer, tracked=True):
         # TODO default values for args? If so, fix test_tokens.py
         node_path = layer.get_node_path(node)
@@ -1544,13 +1607,38 @@ class Stage:
         delattr(node, attr_name)
         return True
 
-    def rename_node_attr(self, node, attr_name, new_attr_name, layer):
+    def rename_node_attr(self, node, attr_name, new_attr_name, layer,
+                         refactor=False, comp_layer=None):
+        """Renames a local attr of the given node in the given layer.
+        :param node: Node object
+        :param attr_name: Current attr name
+        :param new_attr_name: Desired attr name, made unique if taken
+        :param layer: SpecLayer to rename in
+        :param refactor: If True the attr ref tokens in the layer that
+        resolve to the renamed attr are updated to the new name, see
+        `get_attr_ref_changes`.
+        :param comp_layer: CompLayer from before the rename, used to tell
+        which tokens resolve to the attr. Built if not given and needed.
+        :return: List of token changes made, empty unless refactoring. Give
+        it to `apply_attr_ref_changes` with revert=True to undo them.
+        """
         node = self.get_node_spec(node)
         node_path = layer.get_node_path(node)
         # get valid new name
         new_name = self.get_unique_attr_name(node_path, layer, attr_name=new_attr_name)
+        changes = []
         # rename
         if attr_name in get_node_local_attr_names(node_path, [layer]):
+            if refactor:
+                # Found before renaming, the comp shares the spec nodes
+                comp_layer = comp_layer or self.build_stage()
+                changes = self.get_attr_ref_changes(node_path, attr_name,
+                                                    new_name, layer,
+                                                    comp_layer)
+                # The renamed attr's own value moves with it
+                for i, (path, attr, old, new) in enumerate(changes):
+                    if (path, attr) == (node_path, attr_name):
+                        changes[i] = (path, new_name, old, new)
             setattr(node, new_name, getattr(node, attr_name))
             delattr(node, attr_name)
             for meta_attr_suffix in self.meta_attrs:
@@ -1559,6 +1647,98 @@ class Stage:
                     new_meta_attr_name = new_name + meta_attr_suffix
                     setattr(node, new_meta_attr_name, getattr(node, meta_attr))
                     delattr(node, meta_attr)
+            self.apply_attr_ref_changes(changes, layer)
+        return changes
+
+    def get_attr_ref_changes(self, node_path, attr_name, new_attr_name,
+                             layer, comp_layer):
+        """Finds the attr ref tokens in the given layer that resolve to
+        `attr_name` on the node at `node_path`, and what they become if
+        the attr is called `new_attr_name`. That covers `${attr}` in the node
+        itself and in nodes that inherit the attr from it (descendants and
+        instances that do not have their own), plus `${/path.attr}` and
+        relative `${../path.attr}` tokens anywhere in the layer that land on
+        one of those nodes. Code and attr values are both searched.
+        Nothing is returned if another layer still gives the node the attr,
+        since then the tokens still resolve.
+        :param node_path: String of node path the attr is renamed on
+        :param attr_name: String of the attr name tokens use now
+        :param new_attr_name: String of the attr name they should use
+        :param layer: SpecLayer to search
+        :param comp_layer: CompLayer from before the rename
+        :return: List of tuples (node_path, attr_name, old_value, new_value)
+        where attr_name is INTERNAL_ATTRS.COMPUTE for code.
+        """
+        others = [l for l in get_active_layers(self._sub_layers)
+                  if l is not layer]
+        if others and self.get_layers_with_opinion(node_path, others,
+                                                   attr_name):
+            logger.info('{} still has {} from another layer, its tokens are '
+                        'left as they are.'.format(node_path, attr_name))
+            return []
+
+        def refers_to_attr(token, from_path):
+            content = tokens.get_token_content(token)
+            if self.determine_token_type(content) != TOKENTYPE.ATTR:
+                return None
+            ref_path, ref_attr = nxt_path.path_attr_partition(content)
+            if not ref_attr:
+                ref_path, ref_attr = None, content
+            if ref_attr != attr_name:
+                return None
+            target_path = from_path
+            if ref_path:
+                target_path = nxt_path.expand_relative_node_path(ref_path,
+                                                                 from_path)
+            target = comp_layer.lookup(target_path)
+            if target is None:
+                return None
+            _, source_path = self.get_node_attr_source(target, attr_name)
+            if source_path != node_path:
+                return None
+            new_content = content[:len(content) - len(attr_name)]
+            return tokens.make_token_str(new_content + new_attr_name)
+
+        def refactored(text, from_path):
+            if not isinstance(text, str):
+                return text
+            for token in self.get_tokens_from(text):
+                new_token = refers_to_attr(token, from_path)
+                if new_token:
+                    text = text.replace(token, new_token)
+            return text
+
+        changes = []
+        returns = layer.RETURNS.NodeTable
+        for spec_path, spec_node in layer.descendants(return_type=returns):
+            code, has_code = get_opinion(spec_node, INTERNAL_ATTRS.COMPUTE)
+            if has_code and code:
+                new_code = [refactored(line, spec_path) for line in code]
+                if new_code != code:
+                    changes += [(spec_path, INTERNAL_ATTRS.COMPUTE, code,
+                                 new_code)]
+            for attr in get_node_local_attr_names(spec_path, [layer]):
+                value = getattr(spec_node, attr)
+                new_value = refactored(value, spec_path)
+                if new_value != value:
+                    changes += [(spec_path, attr, value, new_value)]
+        return changes
+
+    @staticmethod
+    def apply_attr_ref_changes(changes, layer, revert=False):
+        """Sets the values from `get_attr_ref_changes` or
+        `retarget_instance_paths` on the layer's nodes. Only the spec layer
+        is changed, the comp has to be rebuilt after.
+        :param changes: List of (node_path, attr_name, old_value, new_value)
+        :param layer: SpecLayer the changes were found in
+        :param revert: If True the old values are put back
+        :return: None
+        """
+        for node_path, attr, old_value, new_value in changes:
+            spec_node = layer.lookup(node_path)
+            if spec_node is None:
+                continue
+            setattr(spec_node, attr, old_value if revert else new_value)
 
     def can_rename_targeted(self, old_path, new_path, layer, comp_layer):
         """Whether a rename can be composited in place, without a rebuild.
@@ -1929,6 +2109,8 @@ class Stage:
             (target_layer.real_path, node_path),
         )
         if comp_layer and not unchanged:
+            if self.break_instance_cycles(comp_layer, [node_path]):
+                return list(set(dirty_nodes + [node_path]))
             proxy_map = self.targeted_comp_proxies(comp_node, node_path, comp_layer)
             dirty_nodes += self.targeted_comp_post_proxies(proxy_map, comp_layer)
         return list(set(dirty_nodes))
@@ -2300,6 +2482,11 @@ class Stage:
             node_path = layer.get_node_path(node)
             source_path = nxt_path.expand_relative_node_path(source_path, node_path)
             resolve_source_node = layer.lookup(source_path)
+            if attr_name == INTERNAL_ATTRS.COMPUTE and resolve_source_node:
+                # Code is kept as a list of lines, substitute it as text
+                return self.get_node_code_string(
+                    resolve_source_node, layer, data_state=DATA_STATE.RESOLVED
+                )
             return self.get_node_attr_value(
                 resolve_source_node, attr_name=attr_name, layer=layer, resolved=True
             )
@@ -2374,8 +2561,7 @@ class Stage:
         """
         file_path = self.resolve(node, text, layer)
         try:
-            with open(file_path) as fp:
-                contents = fp.read()
+            contents = nxt_io.read_text(file_path)
         except IOError:
             logger.error("Failed to get contents of {}".format(file_path))
             return ""
@@ -3040,6 +3226,20 @@ class Stage:
         self.assign_layer_parents([layer])
 
     def build_stage(self, from_idx=0, node_paths=()):
+        # A comp makes tens of thousands of classes and lists, and Python's
+        # garbage collector, set off by that many new objects, walked every
+        # object in the session again and again: a third of a big comp's
+        # time. Nothing a comp makes is garbage until it is done, so the
+        # collector waits until then. A host that turned it off keeps it off.
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            return self._build_stage(from_idx, node_paths)
+        finally:
+            if collecting:
+                gc.enable()
+
+    def _build_stage(self, from_idx=0, node_paths=()):
         if node_paths and list(node_paths) != [nxt_path.WORLD]:
             raise NotImplementedError(
                 "Only the world node path is supported " "at this time!"
@@ -3090,21 +3290,27 @@ class Stage:
         if not comp_layer._sublayer_node_tables:
             logger.compinfo("No nodes found!")
             return comp_layer
-        """Pre proxy comp"""
-        node_count = self.comp_pre_proxies(comp_layer=comp_layer)
-        """Proxy comp"""
-        proxy_count, loops = self.comp_proxies(
-            comp_layer=comp_layer, node_count=node_count
-        )
-        """Post proxy comp"""
-        try:
-            root_count, total_count = self.post_proxy_comp(comp_layer)
+        planned = comp_plan.build(self, comp_layer)
+        if planned is not None:
+            node_count, proxy_count, loops, root_count, total_count = planned
             logger.compinfo(("Number of nodes -->", total_count))
             logger.compinfo(("Number of roots --> ", root_count))
-        except Exception as e:
-            logger.debug(e)
-            logger.critical("The comp encounter a critical error")
-            comp_layer.failure = traceback.format_exc()
+        else:
+            """Pre proxy comp"""
+            node_count = self.comp_pre_proxies(comp_layer=comp_layer)
+            """Proxy comp"""
+            proxy_count, loops = self.comp_proxies(
+                comp_layer=comp_layer, node_count=node_count
+            )
+            """Post proxy comp"""
+            try:
+                root_count, total_count = self.post_proxy_comp(comp_layer)
+                logger.compinfo(("Number of nodes -->", total_count))
+                logger.compinfo(("Number of roots --> ", root_count))
+            except Exception as e:
+                logger.debug(e)
+                logger.critical("The comp encounter a critical error")
+                comp_layer.failure = traceback.format_exc()
 
         logger.compinfo(("Number of instances created --> ", proxy_count))
         logger.compinfo(("Number of layers --> ", active_layer_count))
@@ -3514,6 +3720,7 @@ class Stage:
             loops += 1
             added_inst_count = 0
             to_do = []
+            self.break_instance_cycles(comp_layer)
             instance_sorted = self.sort_instances(comp_layer, deep_sort=True)
             for _, comp_node in instance_sorted:
                 node_path = comp_layer.get_node_path(comp_node)
@@ -3557,6 +3764,9 @@ class Stage:
         instance_sorted_nodes = self.sort_instances(comp_layer)
         for arc in CompArc.POST_PROXY_ARCS:
             overload_attrs = CompArc.INHERITANCE_MAP[arc]
+            # (node path, node, parent) for every node the parent arc gives a
+            # base to. See _add_parent_bases.
+            parent_bases = []
             for _, comp_node in instance_sorted_nodes:
                 base_path = None
                 node_path = comp_layer.get_node_path(comp_node)
@@ -3618,7 +3828,7 @@ class Stage:
                 if arc == CompArc.INSTANCE:
                     self._safe_mro_add_base_class(comp_node, base)
                 else:
-                    self._add_base_class(comp_node, base)
+                    parent_bases += [(node_path, comp_node, base)]
                 # Assemble roots and node count
                 parent_path = getattr(comp_node, INTERNAL_ATTRS.PARENT_PATH)
                 no_parent = parent_path is nxt_path.WORLD
@@ -3628,8 +3838,26 @@ class Stage:
                 if arc_idx == 0:
                     total_count += 1
                 del base, node_path, comp_node
+            self._add_parent_bases(parent_bases)
             arc_idx += 1
         return root_count, total_count
+
+    def _add_parent_bases(self, parent_bases):
+        """Give each node its parent as a base, parents before children.
+
+        The parent arc copies no attrs, so each node ends up with the same
+        bases whatever order they are added in. Setting a class's bases has
+        Python work out the MRO again for every class already inheriting
+        from it, so adding them top down, when nothing inherits from a node
+        yet, saves redoing it for each node's whole subtree.
+
+        :param parent_bases: (node path, comp node, parent comp node) tuples
+        :type parent_bases: list
+        """
+        depth = nxt_path.get_path_depth
+        parent_bases.sort(key=lambda item: depth(item[0]))
+        for _, comp_node, base in parent_bases:
+            self._add_base_class(comp_node, base)
 
     def targeted_comp_post_proxies(self, proxy_map, comp_layer=None):
         """Given a proxy map, this function finishes the compositing of nodes
@@ -3770,6 +3998,80 @@ class Stage:
         return real_inst_path
 
     @staticmethod
+    def find_instance_cycle(node_path, comp_node, comp_layer):
+        """Follows the instance chain of the given node and returns it as a
+        list of node paths if it leads back to the node or to one of its
+        ancestors. Such a node would have to contain itself, so comping it
+        either never ends or fails to build an inheritance order.
+        A node directly instancing its own ancestor is left to the ancestor
+        check in `discover_proxies`.
+        :param node_path: String of node path
+        :param comp_node: CompNode
+        :param comp_layer: CompLayer
+        :return: List of node paths ending in the repeated path, or None
+        """
+        _expand = nxt_path.expand_relative_node_path
+        chain = [node_path]
+        node, path = comp_node, node_path
+        while True:
+            inst_path = getattr(node, INTERNAL_ATTRS.INSTANCE_PATH, None)
+            if not inst_path or inst_path is nxt_path.WORLD:
+                return None
+            inst_path = _expand(inst_path, path)
+            closes = (inst_path == node_path or
+                      nxt_path.is_ancestor(node_path, inst_path))
+            if closes and len(chain) == 1 and inst_path != node_path:
+                return None
+            if closes:
+                return chain + [inst_path]
+            if inst_path in chain:
+                # A cycle that does not pass through this node, it is
+                # reported when its own members are checked.
+                return None
+            node = comp_layer.lookup(inst_path)
+            if node is None:
+                return None
+            chain += [inst_path]
+            path = inst_path
+
+    def break_instance_cycles(self, comp_layer, node_paths=None):
+        """Finds nodes whose instance chain leads back to themselves or to
+        one of their ancestors, logs the cycle and ignores the instance
+        path on the node the cycle was found from, so comping can go on.
+        Only the comp node is changed, the saved instance path is kept.
+        :param comp_layer: CompLayer
+        :param node_paths: Optional list of node paths whose instance may be
+        ignored, any cycle that runs through one of them breaks there. When
+        omitted every node is checked and breaks its own cycle.
+        :return: List of node paths whose instance was ignored
+        """
+        broken = []
+        for _, comp_node in list(comp_layer._node_table):
+            if not getattr(comp_node, INTERNAL_ATTRS.INSTANCE_PATH, None):
+                continue
+            node_path = comp_layer.get_node_path(comp_node)
+            chain = self.find_instance_cycle(node_path, comp_node, comp_layer)
+            if not chain:
+                continue
+            if node_paths is None:
+                break_path = node_path
+            else:
+                break_path = None
+                for path in chain[:-1]:
+                    if path in node_paths:
+                        break_path = path
+                        break
+                if break_path is None:
+                    continue
+            msg = "Circular instance: {}. Ignoring the instance path on {}."
+            logger.error(msg.format(" -> ".join(chain), break_path),
+                         links=[break_path])
+            break_node = comp_layer.lookup(break_path)
+            setattr(break_node, INTERNAL_ATTRS.INSTANCE_PATH, None)
+            broken += [break_path]
+        return broken
+
+    @staticmethod
     def update_inherited_attrs(comp_node, comp_layer, arcs=CompArc.ALL_ARCS):
         handled_arcs = []
         handled_attrs = []
@@ -3815,6 +4117,11 @@ class Stage:
         if not base:
             logger.error("Invalid baseclass provided!")
             return
+        if comp_node in base.__mro__:
+            # It would inherit from itself, see _replace_base_classes.
+            logger.debug('Left out a base of {} that inherits from it'
+                         ''.format(comp_node))
+            return
         comp_node.__bases__ += (base,)
 
     @staticmethod
@@ -3825,6 +4132,15 @@ class Stage:
             if not bases:
                 logger.critical("No valid bases found in the bases tuple!")
                 return
+        # A node instancing its own descendant, or anything inheriting from
+        # it, would inherit from itself. A comp leaves that instance out,
+        # so this does too. Assigning it raised inside the editor's undo
+        # stack, which took the whole application down.
+        acyclic = tuple(b for b in bases if comp_node not in b.__mro__)
+        if len(acyclic) != len(bases):
+            logger.debug('Left out a base of {} that inherits from it'
+                         ''.format(comp_node))
+            bases = acyclic or comp_node.__bases__
         if bases != comp_node.__bases__:
             comp_node.__bases__ = bases
         return
@@ -4314,6 +4630,8 @@ class Stage:
         :return: a runtime CompLayer object
         :rtype: CompLayer
         """
+        # A comp made here is made for this run, so it is run in.
+        use_layer = not layer
         if not layer:
             layer = self.build_stage(from_idx=0)
 
@@ -4339,9 +4657,11 @@ class Stage:
                         )
 
         exec_order = layer.get_exec_order(start_path)
-        return self.execute_nodes(exec_order, layer, parameters)
+        return self.execute_nodes(exec_order, layer, parameters,
+                                  use_layer=use_layer)
 
-    def execute_nodes(self, node_paths, layer, parameters=None):
+    def execute_nodes(self, node_paths, layer, parameters=None,
+                      use_layer=False):
         """Execute nodes at given `node_paths` using given `layer`. Returns
         runtime layer object that if passed as layer argument to successive
         calls will "continue" execution with the same cached values.
@@ -4355,6 +4675,12 @@ class Stage:
         :param parameters: Optional dict of {'/node.attr': value} to be
         applied before execution begins.
         :type parameters: dict
+        :param use_layer: True when layer, a comp layer that is not a
+            runtime layer, was composited for this run and the stage is
+            unchanged since: it is run in, rather than composited again.
+            Left False, layer is left as it is, and the run is in a new
+            comp of the stage as it is now.
+        :type use_layer: bool
         :raises ValueError: When layer argument has invalid value;
         GraphError: For any exception raised by a node's compute.
         :return: Runtime CompLayer that can be used for continued execution.
@@ -4367,7 +4693,10 @@ class Stage:
         nxt_path.clear_file_expand_cache()
         self._inferred_comp_cache = {}
         if not layer.runtime:
-            dup_comp = self.build_stage(layer.layer_idx())
+            if use_layer:
+                dup_comp = layer
+            else:
+                dup_comp = self.build_stage(layer.layer_idx())
             runtime_layer = self.setup_runtime_layer(dup_comp, parameters=parameters)
         else:
             runtime_layer = layer
@@ -4546,8 +4875,17 @@ class Stage:
         runtime_layer = comp_layer
         runtime_layer.runtime = True
         return_type = runtime_layer.RETURNS.NodeTable
-        for path, node in runtime_layer.descendants(return_type=return_type):
-            setattr(node, INTERNAL_ATTRS.NODE_PATH, path)
+        # The many small lists made here set off the collector, which walks
+        # every class of the comp each time, as in build_stage.
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            for path, node in runtime_layer.descendants(
+                    return_type=return_type):
+                setattr(node, INTERNAL_ATTRS.NODE_PATH, path)
+        finally:
+            if collecting:
+                gc.enable()
         # Check for layer node
         layer_node = comp_layer.lookup(nxt_path.WORLD)
         if not layer_node:
@@ -4657,6 +4995,8 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
     skip = INTERNAL_ATTRS.PROTECTED + (INTERNAL_ATTRS.CACHED_CODE,)
     console = runtime_layer._console
     graph_globals = console.globals
+    world_node = runtime_layer.lookup(nxt_path.WORLD)
+    world_classes = set(world_node.__mro__) if world_node else set()
     for attr in dir(rt_node):
         if attr in skip:
             continue
@@ -4666,6 +5006,13 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
         real = stage.get_attr_as_real_data_type(
             rt_node, attr, runtime_layer, _globals=graph_globals
         )
+        if _attr_owner(rt_node, attr) in world_classes:
+            # The world node's attrs are shared by the whole graph, just as
+            # they are through STAGE, so they are not copied. Copying a large
+            # one cost every node that ran after it was made.
+            pre_run_cache[attr] = real
+            setattr(frame_node, attr, real)
+            continue
         try:
             pre_run_cache[attr] = copy.deepcopy(real)
             setattr(frame_node, attr, copy.deepcopy(real))
@@ -4697,7 +5044,7 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
         clean_globals(lines, good_keys, console.globals)
     for attr_name, pre_run_val in pre_run_cache.items():
         post_run_val = getattr(frame_node, attr_name)
-        if pre_run_val == post_run_val:
+        if pre_run_val is post_run_val or pre_run_val == post_run_val:
             continue
         # Push only changed values back to rt_node, which represents
         # what is inherited by children/instances
@@ -4705,6 +5052,14 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
     if exit_exception:
         raise exit_exception
     return console.globals
+
+
+def _attr_owner(node, attr):
+    """Returns the class in the node's mro that holds the given attr."""
+    for cls in node.__mro__:
+        if attr in cls.__dict__:
+            return cls
+    return None
 
 
 def clean_globals(code_lines, good_keys, global_dict):
