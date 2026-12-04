@@ -2,6 +2,15 @@ name: Unittests
 
 on:
   workflow_dispatch:
+  # The release workflow runs these before publishing, in nxt and, through
+  # it, in nxt_editor, where the editor's tests are run against nxt-core.
+  workflow_call:
+    inputs:
+      QT_DEPENDENCIES:
+        description: 'Kept for callers. The Qt libraries are always installed'
+        required: false
+        default: 'false'
+        type: string
   pull_request:
     branches-ignore: [ release ]
   push:
@@ -40,6 +49,16 @@ jobs:
           done
           exit 1
 
+      - name: Install nxt-core from the matching branch (nxt_editor)
+        if: github.repository != 'nxt-dev/nxt'
+        shell: bash
+        run: |
+          case "${{ github.head_ref || github.ref_name }}" in
+            release) branch=release ;;
+            *) branch=dev ;;
+          esac
+          pip install "git+https://github.com/${{ github.repository_owner }}/nxt.git@$branch"
+
       - name: Install this package
         run: pip install . pytest
 
@@ -47,10 +66,10 @@ jobs:
         if: runner.os == 'Linux'
         env:
           QT_QPA_PLATFORM: offscreen
-        run: xvfb-run -s "-screen 0 1280x1024x24" python -m pytest -q -p no:cacheprovider nxt/test
+        run: xvfb-run -s "-screen 0 1280x1024x24" python -m pytest -q -p no:cacheprovider ${{ github.repository == 'nxt-dev/nxt' && 'nxt/test' || 'nxt_editor/test' }}
 
       - name: Run the tests (Windows)
         if: runner.os == 'Windows'
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -q -p no:cacheprovider nxt/test
+        run: python -m pytest -q -p no:cacheprovider ${{ github.repository == 'nxt-dev/nxt' && 'nxt/test' || 'nxt_editor/test' }}
