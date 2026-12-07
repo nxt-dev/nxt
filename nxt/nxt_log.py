@@ -118,28 +118,27 @@ def track_log_file(path):
         pass
     # Remove old logs
     for log_path in existing_logs[:]:
-        is_file = os.path.isfile(log_path)
-        age = 0.0
-        try:
-            mod_time = os.path.getmtime(log_path)
-            age = time.time() - mod_time
-        except Exception as err:
-            try:
-                if err.errno is errno.ENOENT:
-                    # This is expected behavior. Because files log to tempdir,
-                    # they can be removed at any time by the OS or user.
-                    age = float("inf")
-            except AttributeError:
-                pass
-        if is_file and age > remove_age:
-            try:
-                os.remove(log_path)
-            except Exception as err:
-                logger.exception(err)
-
-        elif not is_file or age > remove_age:
+        if not os.path.isfile(log_path):
+            # Logs go to the temp dir, which the OS or the user can empty
+            # at any time.
             existing_logs.remove(log_path)
-            logger.info('Removing stale log "{}"'.format(log_path))
+            continue
+        try:
+            age = time.time() - os.path.getmtime(log_path)
+        except OSError:
+            continue
+        if age <= remove_age:
+            continue
+        try:
+            os.remove(log_path)
+        except OSError as err:
+            # Another session, one left running for days, still has it
+            # open, and Windows will not delete an open file. It stays
+            # tracked and goes once that session ends.
+            logger.debug('Keeping old log "%s": %s', log_path, err)
+            continue
+        existing_logs.remove(log_path)
+        logger.info('Removed old log "{}"'.format(log_path))
     # add given log and write meta log
     existing_logs.append(path)
     try:
