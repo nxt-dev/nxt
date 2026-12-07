@@ -207,5 +207,54 @@ class SessionLog(unittest.TestCase):
         self.assert_nothing_left()
 
 
+class OldLogs(unittest.TestCase):
+    """Logs over two days old are cleaned up as a session starts."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='nxt_old_logs_')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.real_user_dir = nxt_log.USER_DIR
+        nxt_log.USER_DIR = self.tmp
+        self.addCleanup(setattr, nxt_log, 'USER_DIR', self.real_user_dir)
+        self.meta_log = os.path.join(self.tmp, '.nxt_meta_log')
+
+    def log_file(self, name, days_old):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w') as file_object:
+            file_object.write('log')
+        stamp = os.path.getmtime(path) - days_old * 24 * 60 * 60
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def tracked(self):
+        with open(self.meta_log, 'r', encoding='utf-8') as file_object:
+            return [line.rstrip() for line in file_object]
+
+    def test_old_logs_go_and_new_ones_stay(self):
+        old = self.log_file('old.log', 3)
+        new = self.log_file('new.log', 1)
+        gone = os.path.join(self.tmp, 'gone.log')
+        with open(self.meta_log, 'w', encoding='utf-8') as file_object:
+            file_object.writelines(p + '\n' for p in (old, new, gone))
+        nxt_log.track_log_file('this.log')
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(new))
+        self.assertEqual([new, 'this.log'], self.tracked())
+
+    def test_an_old_log_still_open_is_kept_quietly(self):
+        # Windows will not delete a file another process has open, a
+        # session left running for days say.
+        old = self.log_file('old.log', 3)
+        with open(self.meta_log, 'w', encoding='utf-8') as file_object:
+            file_object.write(old + '\n')
+        in_use = PermissionError(13, 'in use by another process')
+        logger = logging.getLogger(nxt_log.__name__)
+        with mock.patch.object(nxt_log.os, 'remove', side_effect=in_use):
+            with self.assertNoLogs(logger, level=logging.WARNING):
+                nxt_log.track_log_file('this.log')
+        self.assertTrue(os.path.exists(old))
+        self.assertEqual([old, 'this.log'], self.tracked())
+
+
 if __name__ == '__main__':
     unittest.main()
