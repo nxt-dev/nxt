@@ -59,6 +59,66 @@ class CLI(unittest.TestCase):
         self.assertTrue(self.read_test_path() == 'from_file')
 
 
+class EnvOnTheCommandLine(CLI):
+    """--env-file and -e say where the test graph writes, in place of the
+    variable being set before nxt starts."""
+    # Those are about the variable set outside.
+    test_basic_cli_exec = test_cli_parameters = test_file_parameters = None
+
+    def setUp(self):
+        super(EnvOnTheCommandLine, self).setUp()
+        self.test_env.pop('_TEST_WRITE_PATH')
+        self.env_file = get_test_file_path('delete_me_env.json')
+        self.addCleanup(self.remove, self.env_file)
+
+    @staticmethod
+    def remove(path):
+        if os.path.isfile(path):
+            os.remove(path)
+
+    def write_env_file(self, write_path):
+        with open(self.env_file, 'w') as fp:
+            json.dump({'variables': {'_TEST_WRITE_PATH': write_path}}, fp)
+
+    def call(self, *args):
+        return subprocess.call([sys.executable, '-m', 'nxt.cli', 'exec',
+                                self.test_graph] + list(args),
+                               env=self.test_env)
+
+    def test_a_variable_given_with_e(self):
+        self.assertEqual(0, self.call('-e', '_TEST_WRITE_PATH=' +
+                                      self.test_path))
+        self.assertEqual('default', self.read_test_path())
+
+    def test_an_env_file_given_for_the_run(self):
+        self.write_env_file(self.test_path)
+        self.assertEqual(0, self.call('--env-file', self.env_file))
+        self.assertEqual('default', self.read_test_path())
+
+    def test_e_wins_over_a_file(self):
+        self.write_env_file(self.test_path + '_not_this_one')
+        self.addCleanup(self.remove, self.test_path + '_not_this_one')
+        self.assertEqual(0, self.call(
+            '--env-file', self.env_file, '-e',
+            '_TEST_WRITE_PATH=' + self.test_path, '-p', '/cli_test.my_attr',
+            'with_both'))
+        self.assertEqual('with_both', self.read_test_path())
+        self.assertFalse(os.path.isfile(self.test_path + '_not_this_one'))
+
+    def test_what_is_not_name_equals_value_is_refused(self):
+        self.assertEqual(2, self.call('-e', 'no_equals_sign'))
+
+    def test_a_given_file_that_cannot_be_read_stops_the_run(self):
+        self.assertEqual(2, self.call('--env-file',
+                                      self.env_file + '_missing'))
+        with open(self.env_file, 'w') as fp:
+            fp.write('{not json')
+        self.assertEqual(2, self.call(
+            '--env-file', self.env_file, '-e',
+            '_TEST_WRITE_PATH=' + self.test_path))
+        self.assertFalse(os.path.isfile(self.test_path))
+
+
 class PythonEntry(unittest.TestCase):
 
     graph_path = get_test_file_path("StageRuntimeScope.nxt")

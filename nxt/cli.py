@@ -10,6 +10,7 @@ import traceback
 # Internal
 from nxt.session import Session
 
+from nxt import env_files
 from nxt import legacy
 from nxt import nxt_log
 from nxt.constants import (API_VERSION, GRAPH_VERSION, NXT_DCC_ENV_VAR,
@@ -213,6 +214,19 @@ def main():
     '''
     exec_parser.add_argument('-p', '--parameters', nargs="*",
                              help=parameters_help, default=())
+    env_file_help = ('An env file to read for this run, after the site\'s, '
+                     'the user\'s and those in NXT_ENV_FILES. Can be given '
+                     'more than once.')
+    env_help = ('NAME=value: an environment variable to set for this run, '
+                'whatever the env files say. Can be given more than once.')
+    env_parsers = [exec_parser]
+    if has_editor:
+        env_parsers.append(gui_parser)
+    for env_parser in env_parsers:
+        env_parser.add_argument('--env-file', action='append', default=[],
+                                metavar='PATH', help=env_file_help)
+        env_parser.add_argument('-e', '--env', action='append', default=[],
+                                metavar='NAME=value', help=env_help)
 
     legacy_parser.add_argument('-gui', '--gui',
                                help='launch visual editor session '
@@ -256,6 +270,22 @@ def main():
     if not hasattr(args, 'which'):
         parser.parse_args(['-h'])
         return
+    given_files = getattr(args, 'env_file', None) or []
+    given_variables = getattr(args, 'env', None) or []
+    if given_files or given_variables:
+        for path in given_files:
+            if not os.path.isfile(path):
+                parser.error('--env-file: {} does not exist'.format(path))
+            # Asked for by name, so one that cannot be read stops the run
+            # rather than being skipped as a listed file is.
+            try:
+                env_files.EnvFile.load(path)
+            except (env_files.EnvFileError, OSError) as error:
+                parser.error('--env-file: {}'.format(error))
+        try:
+            env_files.apply_given(given_files, given_variables)
+        except env_files.EnvFileError as error:
+            parser.error('-e: {}'.format(error))
     if args.which == 'legacy':
         if args.gui:
             logger.warning('The flag -gui will be depreciated at 2.0, please '

@@ -424,6 +424,48 @@ def apply(paths=None):
     return result, problems
 
 
+def apply_given(paths=(), assignments=()):
+    """Take what a command line gave for this run: more env files, and
+    variables written as NAME=value.
+
+    The files are added to the end of NXT_ENV_FILES, so they are read after
+    every other file and have the last word among files. A variable given
+    here is set as if the shell had set it: no file changes it. On Windows
+    a variable given no value, NAME=, is not passed on to a process started
+    from this one, as the system has no empty variables.
+
+    This runs after nxt is imported, so what a plugin read while it loaded
+    is from before.
+
+    :param paths: env files, relative ones to the working directory
+    :param assignments: 'NAME=value' strings
+    :raises EnvFileError: for an assignment that is not NAME=value
+    :return: what apply() returns
+    :rtype: (OrderedDict, list)
+    """
+    pairs = []
+    for assignment in assignments:
+        name, equals, value = assignment.partition('=')
+        name = name.strip()
+        if not equals or not re.match(_NAME + '$', name):
+            raise EnvFileError('"{}" is not NAME=value'.format(assignment))
+        pairs.append((name, value))
+    for name, value in pairs:
+        os.environ[name] = value
+        # Not a value a file gave any more, so apply leaves it alone.
+        _applied.pop(_key(name), None)
+    if paths:
+        given = [os.path.abspath(path) for path in paths]
+        # One that was listed already moves to the end, where it is given.
+        last = set(_identity(path) for path in given)
+        listed = [path for path in
+                  os.environ.get(ENV_FILES_ENV_VAR, '').split(os.pathsep)
+                  if path.strip() and _identity(path.strip()) not in last]
+        listed.extend(given)
+        os.environ[ENV_FILES_ENV_VAR] = os.pathsep.join(listed)
+    return apply()
+
+
 def variable_compact(filepath):
     """A file under a folder an env file variable names, written from it.
 
