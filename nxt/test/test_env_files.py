@@ -61,6 +61,46 @@ class EnvFilesCase(unittest.TestCase):
         return self.folder.replace(os.sep, '/')
 
 
+class GivenOnTheCommandLine(EnvFilesCase):
+
+    def test_a_given_file_is_read_after_the_listed_ones(self):
+        listed = write(self.path('listed.json'), {'NXT_T_A': 'listed',
+                                                  'NXT_T_B': 'listed'})
+        given = write(self.path('given.json'), {'NXT_T_A': 'given'})
+        os.environ[env_files.ENV_FILES_ENV_VAR] = listed
+        env_files.apply()
+        env_files.apply_given([given])
+        self.assertEqual('given', os.environ['NXT_T_A'])
+        self.assertEqual('listed', os.environ['NXT_T_B'])
+        self.assertEqual(
+            [listed, os.path.abspath(given)],
+            os.environ[env_files.ENV_FILES_ENV_VAR].split(os.pathsep))
+
+    def test_a_file_listed_already_moves_to_the_end(self):
+        first = write(self.path('first.json'), {'NXT_T_A': 'first'})
+        later = write(self.path('later.json'), {'NXT_T_A': 'later'})
+        os.environ[env_files.ENV_FILES_ENV_VAR] = os.pathsep.join(
+            [first, later])
+        env_files.apply_given([first])
+        self.assertEqual('first', os.environ['NXT_T_A'])
+
+    def test_a_given_variable_wins_over_every_file(self):
+        env = write(self.path('env.json'), {'NXT_T_A': 'file'})
+        env_files.apply([env])
+        self.assertEqual('file', os.environ['NXT_T_A'])
+        env_files.apply_given([env], ['NXT_T_A=given', 'NXT_T_B=a=b'])
+        self.assertEqual('given', os.environ['NXT_T_A'])
+        self.assertEqual('a=b', os.environ['NXT_T_B'])
+        self.assertFalse(env_files.is_applied('NXT_T_A'))
+
+    def test_an_assignment_without_a_name_is_refused(self):
+        for bad in ('NXT_T_A', '=value', 'two words=1'):
+            with self.assertRaises(env_files.EnvFileError):
+                env_files.apply_given([], ['NXT_T_B=fine', bad])
+        # Nothing was set by a call that was refused.
+        self.assertNotIn('NXT_T_B', os.environ)
+
+
 class ApplyingAFile(EnvFilesCase):
 
     def test_sets_what_the_file_says(self):
