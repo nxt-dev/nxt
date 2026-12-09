@@ -8,6 +8,7 @@ import socket
 
 # Internal
 from nxt import nxt_log
+from . import env_files
 from . import nxt_io
 from . import nxt_path
 from . import nxt_layer
@@ -88,6 +89,8 @@ class Session(object):
         :return: New graph object, if load succeeded. Otherwise None.
         :rtype: Graph
         """
+        # Before the layers load, whose references may need its variables.
+        env_files.apply_beside(filepath)
         try:
             layer_data = nxt_io.load_file_data(filepath)
             new_stage = Stage(layer_data=layer_data)
