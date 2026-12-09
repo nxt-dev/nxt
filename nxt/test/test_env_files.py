@@ -44,6 +44,7 @@ class EnvFilesCase(unittest.TestCase):
         # And temporary user and site files, never the real ones.
         for patch in (mock.patch.object(env_files, '_applied', {}),
                       mock.patch.object(env_files, '_declared', []),
+                      mock.patch.object(env_files, '_declared_beside', []),
                       mock.patch.object(env_files, 'USER_ENV_FILE',
                                         self.path('user/env.json')),
                       mock.patch.object(env_files, 'SITE_ENV_FILE',
@@ -59,6 +60,109 @@ class EnvFilesCase(unittest.TestCase):
 
     def directory(self):
         return self.folder.replace(os.sep, '/')
+
+
+class BesideTheGraph(EnvFilesCase):
+
+    def setUp(self):
+        super(BesideTheGraph, self).setUp()
+        os.environ.pop(env_files.NO_GRAPH_ENV_VAR, None)
+        self.graphs = self.path('project/graphs/shared')
+        os.makedirs(self.graphs)
+        self.graph = os.path.join(self.graphs, 'arm.nxt')
+
+    def env_file(self, folder, variables, **extra):
+        return write(os.path.join(self.path(folder),
+                                  env_files.GRAPH_ENV_FILE_NAME),
+                     variables, **extra)
+
+    def test_the_file_is_found_in_a_folder_above(self):
+        self.assertIsNone(env_files.find_beside(self.graph))
+        above = self.env_file('project', {'NXT_T_A': 'above'})
+        self.assertEqual(os.path.abspath(above),
+                         env_files.find_beside(self.graph))
+        nearer = self.env_file('project/graphs', {'NXT_T_A': 'nearer'})
+        self.assertEqual(os.path.abspath(nearer),
+                         env_files.find_beside(self.graph))
+
+    def test_it_sets_what_is_not_set(self):
+        env = self.env_file('project', {
+            'NXT_T_A': '$NXT_ENV_FILE_DIR/graphs', 'NXT_T_B': 'file'})
+        os.environ['NXT_T_B'] = 'shell'
+        path, done = env_files.apply_beside(self.graph)
+        self.assertEqual(os.path.abspath(env), path)
+        self.assertEqual(['NXT_T_A'], list(done))
+        self.assertEqual(self.directory() + '/project/graphs',
+                         os.environ['NXT_T_A'].replace(os.sep, '/'))
+        self.assertEqual('shell', os.environ['NXT_T_B'])
+
+    def test_the_first_graph_loaded_has_the_say(self):
+        self.env_file('project', {'NXT_T_A': 'first'})
+        env_files.apply_beside(self.graph)
+        other = self.path('other')
+        os.makedirs(other)
+        self.env_file('other', {'NXT_T_A': 'second'})
+        _, done = env_files.apply_beside(os.path.join(other, 'leg.nxt'))
+        self.assertEqual({}, dict(done))
+        self.assertEqual('first', os.environ['NXT_T_A'])
+
+    def test_the_start_files_applied_again_leave_it(self):
+        self.env_file('project', {'NXT_T_A': 'graph'})
+        env_files.apply_beside(self.graph)
+        env_files.apply([])
+        self.assertEqual('graph', os.environ['NXT_T_A'])
+
+    def test_it_can_be_turned_off(self):
+        self.env_file('project', {'NXT_T_A': 'graph'})
+        os.environ[env_files.NO_GRAPH_ENV_VAR] = '1'
+        self.assertEqual((None, {}), env_files.apply_beside(self.graph))
+        self.assertNotIn('NXT_T_A', os.environ)
+
+    def test_a_broken_file_does_not_raise(self):
+        broken = os.path.join(self.path('project'),
+                              env_files.GRAPH_ENV_FILE_NAME)
+        with open(broken, 'w') as file_object:
+            file_object.write('{not json')
+        path, done = env_files.apply_beside(self.graph)
+        self.assertEqual({}, dict(done))
+
+    def test_loading_a_graph_reads_it(self):
+        from nxt.session import Session
+        from nxt.stage import Stage
+        self.env_file('project', {'NXT_T_A': 'by_session'})
+        with open(self.graph, 'w') as file_object:
+            json.dump({'version': '1.17', 'alias': 'arm', 'nodes': {}},
+                      file_object)
+        # Not for a stage loaded on the side, as for a sub-graph or to
+        # read its parameters: only the graph a session loads has a say.
+        Stage.load_from_filepath(self.graph)
+        self.assertNotIn('NXT_T_A', os.environ)
+        Session().load_file(self.graph)
+        self.assertEqual('by_session', os.environ['NXT_T_A'])
+
+    def test_a_picked_reference_is_written_from_its_variable(self):
+        self.env_file('project', {'NXT_T_A': '$NXT_ENV_FILE_DIR/graphs'})
+        env_files.apply_beside(self.graph)
+        picked = os.path.join(self.path('project/graphs'), 'base.nxt')
+        open(picked, 'w').close()
+        env_files.apply([])
+        self.assertEqual('$NXT_T_A/base.nxt',
+                         env_files.variable_compact(picked))
+
+    def test_a_reference_can_use_what_it_sets(self):
+        from nxt.session import Session
+        self.env_file('project', {'NXT_T_A': '$NXT_ENV_FILE_DIR/graphs'})
+        shared = os.path.join(self.path('project/graphs'), 'base.nxt')
+        with open(shared, 'w') as file_object:
+            json.dump({'version': '1.17', 'alias': 'base',
+                       'nodes': {'/from_base': {}}}, file_object)
+        with open(self.graph, 'w') as file_object:
+            json.dump({'version': '1.17', 'alias': 'arm',
+                       'references': ['$NXT_T_A/base.nxt'], 'nodes': {}},
+                      file_object)
+        stage = Session().load_file(self.graph)
+        comp = stage.build_stage()
+        self.assertIsNotNone(comp.lookup('/from_base'))
 
 
 class ApplyingAFile(EnvFilesCase):
