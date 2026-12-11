@@ -39,14 +39,14 @@ read before plugins load, so a plugin sees what they set. NXT_USER_DIR,
 NXT_SITE_DIR and NXT_ENV_FILES decide which files are read, so a file that
 sets one of them is logged and the variable is passed over.
 
-A graph can bring a file of its own: when a graph is loaded, the first
-`nxt_env.json` found in its folder or a folder above it is read too. Only
-for a graph a session loads, not for a layer it references or a sub-graph
-it runs. It
-comes after everything else and after start-up, so it only sets variables
-that nothing has set yet, and it never changes one that is set: the first
-graph loaded has the say, and what an open graph resolved stays as it
-was. Setting NXT_NO_GRAPH_ENV_FILE=1 turns the search off.
+A graph can bring a file of its own, when NXT_GRAPH_ENV_FILE is set to 1
+(it is off otherwise, as a file beside a graph from anywhere could set
+PYTHONPATH): when a graph is loaded, the first `nxt_env.json` found in its
+folder or a folder above it is read too. Only for a graph a session loads,
+not for a layer it references or a sub-graph it runs. It comes after
+everything else and after start-up, so it only sets variables that nothing
+has set yet, and it never changes one that is set: the first graph loaded
+has the say, and what an open graph resolved stays as it was.
 
 A `$NAME` that is not set is left in the value as written, and logged with
 the file and the variable it is in. Names are matched the way the
@@ -70,8 +70,9 @@ FILE_DIR_VAR = 'NXT_ENV_FILE_DIR'
 ENV_FILE_NAME = 'env.json'
 #: The file looked for beside a graph and in the folders above it.
 GRAPH_ENV_FILE_NAME = 'nxt_env.json'
-#: Set to anything but 0 or nothing, no file is looked for beside graphs.
-NO_GRAPH_ENV_VAR = 'NXT_NO_GRAPH_ENV_FILE'
+#: Set to anything but 0 or nothing, graphs bring their nxt_env.json. It
+#: can be set in an env file read at start-up, the user's for one.
+GRAPH_ENV_VAR = 'NXT_GRAPH_ENV_FILE'
 FORMAT_VERSION = 1
 USER_ENV_FILE = os.path.join(USER_CONFIG_DIR, ENV_FILE_NAME)
 SITE_ENV_FILE = os.path.join(SITE_CONFIG_DIR, ENV_FILE_NAME)
@@ -386,6 +387,37 @@ def read_files(paths=None, problems=None):
     return loaded
 
 
+def _file_variables(paths, problems):
+    """Each variable the env files set, in the order they apply, passing
+    over the ones that decide which files are read.
+
+    :return: (EnvFile, name) pairs
+    """
+    refused = set(_key(name) for name in NOT_FROM_A_FILE)
+    for env_file in read_files(paths, problems):
+        for name in env_file.variables:
+            if _key(name) in refused:
+                logger.warning('{}: {} cannot be set from an env file, it '
+                               'decides which env files are read. Set it '
+                               'before nxt starts.'.format(env_file.path,
+                                                           name))
+                continue
+            yield env_file, name
+
+
+def _resolved(env_file, name):
+    """A variable's value, saying which variables it uses are not set."""
+    unset = []
+    value = env_file.resolve(name, unset)
+    _warn_unset(env_file, unset, name)
+    return value
+
+
+def _log_problems(problems):
+    for path, message in problems:
+        logger.warning('Env file skipped: {} ({})'.format(path, message))
+
+
 def apply(paths=None):
     """Set the variables the env files hold.
 
@@ -404,41 +436,38 @@ def apply(paths=None):
     problems = []
     result = OrderedDict()
     declared = set()
-    refused = set(_key(name) for name in NOT_FROM_A_FILE)
     del _declared[:]
-    for env_file in read_files(paths, problems):
-        for name in env_file.variables:
-            key = _key(name)
-            if key in refused:
-                logger.warning('{}: {} cannot be set from an env file, it '
-                               'decides which env files are read. Set it '
-                               'before nxt starts.'.format(env_file.path,
-                                                           name))
-                continue
-            if key not in declared:
-                declared.add(key)
-                _declared.append(name)
-            ours = key in applied and environ.get(name) == applied[key]
-            if name in environ and not ours and key not in result:
-                logger.debug('{} is already set, {} does not change it'
-                             ''.format(name, env_file.path))
-                continue
-            unset = []
-            value = env_file.resolve(name, unset)
-            _warn_unset(env_file, unset, name)
-            environ[name] = value
-            applied[key] = value
-            result.pop(key, None)
-            result[key] = (value, env_file.path)
+    for env_file, name in _file_variables(paths, problems):
+        key = _key(name)
+        if key not in declared:
+            declared.add(key)
+            _declared.append(name)
+        ours = key in applied and environ.get(name) == applied[key]
+        if name in environ and not ours and key not in result:
+            logger.debug('{} is already set, {} does not change it'
+                         ''.format(name, env_file.path))
+            continue
+        value = _resolved(env_file, name)
+        environ[name] = value
+        applied[key] = value
+        result.pop(key, None)
+        result[key] = (value, env_file.path)
     for key in list(applied):
         if key in result:
             continue
         if environ.get(key) == applied[key]:
             del environ[key]
         del applied[key]
-    for path, message in problems:
-        logger.warning('Env file skipped: {} ({})'.format(path, message))
+    _log_problems(problems)
     return result, problems
+
+
+def graph_env_files_on():
+    """Whether graphs bring their nxt_env.json, see GRAPH_ENV_VAR.
+
+    :rtype: bool
+    """
+    return os.environ.get(GRAPH_ENV_VAR, '').strip() not in ('', '0')
 
 
 def find_beside(graph_path):
@@ -463,6 +492,7 @@ def find_beside(graph_path):
 def apply_beside(graph_path):
     """Set the variables of the env file a graph brings, see find_beside,
     that are not set yet. One that is set, by whoever, is left as it is.
+    Nothing is done unless graph_env_files_on().
 
     Never raises: a graph must load whatever is wrong with the file.
 
@@ -471,7 +501,7 @@ def apply_beside(graph_path):
     :rtype: (str or None, OrderedDict)
     """
     done = OrderedDict()
-    if os.environ.get(NO_GRAPH_ENV_VAR, '0').strip() not in ('', '0'):
+    if not graph_env_files_on():
         return None, done
     try:
         path = find_beside(graph_path)
@@ -479,27 +509,17 @@ def apply_beside(graph_path):
             return None, done
         problems = []
         left = []
-        refused = set(_key(name) for name in NOT_FROM_A_FILE)
-        for env_file in read_files([path], problems):
-            for name in env_file.variables:
-                if _key(name) in refused:
-                    logger.warning('{}: {} cannot be set from an env file.'
-                                   ''.format(env_file.path, name))
-                    continue
-                if name not in _declared_beside:
-                    _declared_beside.append(name)
-                if name in os.environ:
-                    if name not in done and name not in left:
-                        left.append(name)
-                    continue
-                unset = []
-                value = env_file.resolve(name, unset)
-                _warn_unset(env_file, unset, name)
-                os.environ[name] = value
-                done[name] = value
-        for problem_path, message in problems:
-            logger.warning('Env file skipped: {} ({})'.format(problem_path,
-                                                              message))
+        for env_file, name in _file_variables([path], problems):
+            if name not in _declared_beside:
+                _declared_beside.append(name)
+            if name in os.environ:
+                if name not in done and name not in left:
+                    left.append(name)
+                continue
+            value = _resolved(env_file, name)
+            os.environ[name] = value
+            done[name] = value
+        _log_problems(problems)
         if done:
             logger.info('{} set {}'.format(path, ', '.join(done)))
         if left:

@@ -66,7 +66,7 @@ class BesideTheGraph(EnvFilesCase):
 
     def setUp(self):
         super(BesideTheGraph, self).setUp()
-        os.environ.pop(env_files.NO_GRAPH_ENV_VAR, None)
+        os.environ[env_files.GRAPH_ENV_VAR] = '1'
         self.graphs = self.path('project/graphs/shared')
         os.makedirs(self.graphs)
         self.graph = os.path.join(self.graphs, 'arm.nxt')
@@ -112,11 +112,25 @@ class BesideTheGraph(EnvFilesCase):
         env_files.apply([])
         self.assertEqual('graph', os.environ['NXT_T_A'])
 
-    def test_it_can_be_turned_off(self):
+    def test_it_is_off_unless_turned_on(self):
+        # A file beside a graph from anywhere could set PYTHONPATH.
         self.env_file('project', {'NXT_T_A': 'graph'})
-        os.environ[env_files.NO_GRAPH_ENV_VAR] = '1'
-        self.assertEqual((None, {}), env_files.apply_beside(self.graph))
-        self.assertNotIn('NXT_T_A', os.environ)
+        for off in (None, '', '0'):
+            if off is None:
+                os.environ.pop(env_files.GRAPH_ENV_VAR, None)
+            else:
+                os.environ[env_files.GRAPH_ENV_VAR] = off
+            self.assertEqual((None, {}), env_files.apply_beside(self.graph))
+            self.assertNotIn('NXT_T_A', os.environ)
+
+    def test_it_can_be_turned_on_from_a_start_file(self):
+        os.environ.pop(env_files.GRAPH_ENV_VAR, None)
+        os.makedirs(self.path('user'))
+        write(env_files.USER_ENV_FILE, {env_files.GRAPH_ENV_VAR: '1'})
+        env_files.apply()
+        self.env_file('project', {'NXT_T_A': 'graph'})
+        env_files.apply_beside(self.graph)
+        self.assertEqual('graph', os.environ['NXT_T_A'])
 
     def test_a_broken_file_does_not_raise(self):
         broken = os.path.join(self.path('project'),
