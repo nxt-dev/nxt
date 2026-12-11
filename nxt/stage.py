@@ -1,4 +1,6 @@
 # Built-in
+import bisect
+import contextlib
 import copy
 import gc
 import logging
@@ -33,6 +35,8 @@ from .nxt_node import (
     INTERNAL_ATTRS,
 )
 from . import comp_plan
+from . import debugger as line_debugger
+from . import line_skips
 from .nxt_layer import (
     SpecLayer,
     CompLayer,
@@ -2190,36 +2194,52 @@ class Stage:
             return None
 
     def get_node_attr_names(self, node):
-        attrs = []
-        for attr in dir(node):
-            if attr in attrs:
-                continue
-            if attr in self.protected_attrs:
-                continue
-            if attr.endswith(META_ATTRS._suffix):
-                continue
-            attrs += [attr]
-        return attrs
+        protected = set(self.protected_attrs)
+        # dir gives each name once.
+        return [attr for attr in dir(node)
+                if attr not in protected and
+                not attr.endswith(META_ATTRS._suffix)]
 
-    def get_node_instanced_attr_names(self, node, comp_layer):
+    def get_node_instanced_attr_names(self, node, comp_layer, known=None):
+        """The names of the attributes node has from an instance, its own
+        or an ancestor's.
+
+        :param known: a dict to keep what is worked out in, passed again to
+            later lookups while the graph is unchanged, see
+            _known_attr_names
+        :rtype: list
+        """
         if not isinstance(comp_layer, CompLayer):
             logger.error("Wrong layer type supplied, must be comp layer!")
             return []
-        attrs = []
         node_path = comp_layer.get_node_path(node)
+        return list(self._known_attr_names(
+            known, 'instanced', node_path,
+            lambda known: self._instanced_attr_names(node, node_path,
+                                                     comp_layer, known)))
+
+    def _instanced_attr_names(self, node, node_path, comp_layer, known):
+        attrs = []
         s, e = comp_layer._layer_range
         layers = self._sub_layers[s:e]
-        local_attrs = get_node_local_attr_names(node_path, layers)
+        local_attrs = self._known_attr_names(
+            known, 'local', node_path,
+            lambda _: get_node_local_attr_names(node_path, layers))
         parent_path = getattr(node, INTERNAL_ATTRS.PARENT_PATH)
         parent = comp_layer.lookup(parent_path)
         if parent:
-            p_loc = get_node_local_attr_names(parent_path, layers)
-            p_inherits = self.get_node_inherited_attr_names(parent, comp_layer)
-            inherited = p_loc + p_inherits
-            p_inst_attrs = self.get_node_instanced_attr_names(parent, comp_layer)
+            p_loc = self._known_attr_names(
+                known, 'local', parent_path,
+                lambda _: get_node_local_attr_names(parent_path, layers))
+            p_inherits = self.get_node_inherited_attr_names(parent, comp_layer,
+                                                            known)
+            inherited = set(p_loc + p_inherits)
+            p_inst_attrs = self.get_node_instanced_attr_names(parent,
+                                                              comp_layer,
+                                                              known)
             attrs += [a for a in p_inst_attrs if a not in inherited]
         else:
-            inherited = []
+            inherited = set()
         try:
             instance_path = getattr(node, INTERNAL_ATTRS.INSTANCE_PATH)
         except AttributeError:
@@ -2227,18 +2247,41 @@ class Stage:
         instance = comp_layer.lookup(instance_path)
         if not instance_path or not instance:
             return attrs
-        invalid_list = self.protected_attrs + inherited + local_attrs
+        seen = set(attrs)
+        invalid = set(self.protected_attrs) | inherited | set(local_attrs)
         for attr in dir(instance):
-            if attr in attrs:
-                continue
-            if attr in invalid_list:
+            if attr in seen or attr in invalid:
                 continue
             if attr.endswith(META_ATTRS._suffix):
                 continue
-            attrs += [attr]
+            attrs.append(attr)
+            seen.add(attr)
         return attrs
 
-    def get_node_attr_value(self, node, attr_name, layer, resolved=True):
+    @staticmethod
+    def _known_attr_names(known, kind, node_path, work_out):
+        """The names of one kind of attribute of a node, worked out once
+        however often a lookup asks.
+
+        Instanced and inherited attribute names each ask for the other's,
+        a node's and then its parent's, so a node's parent was worked out
+        twice, its grandparent four times, and so on up the hierarchy. On a
+        deep graph that took seconds for every node.
+
+        :param known: {(kind, node path): names}, kept for one lookup, or
+            longer by a caller sure the graph does not change, or None to
+            keep them for this lookup only
+        :param work_out: called with known to work the names out
+        """
+        if known is None:
+            known = {}
+        key = (kind, node_path)
+        if key not in known:
+            known[key] = work_out(known)
+        return known[key]
+
+    def get_node_attr_value(self, node, attr_name, layer, resolved=True,
+                            find_files=True):
         """Get the value of the specified attr from the specified node,
         optionally resolved.
         :param node: node that contains attr.
@@ -2249,6 +2292,9 @@ class Stage:
         :type resolved: bool
         :param layer: Layer object
         :type layer: Layer or CompLayer
+        :param find_files: False to leave file tokens as they are, see
+            resolve
+        :type find_files: bool
         :return: value of the requested attribute, if found, else None
         """
         layer = layer or self.top_layer
@@ -2258,7 +2304,8 @@ class Stage:
             attr_val = ""
 
         if resolved and attr_val:
-            attr_val = self.resolve(node, attr_val, layer, attr_name=attr_name)
+            attr_val = self.resolve(node, attr_val, layer, attr_name=attr_name,
+                                    find_files=find_files)
             return str(attr_val)
         if attr_name in INTERNAL_ATTRS.PROTECTED:
             return attr_val
@@ -2421,10 +2468,22 @@ class Stage:
         return TOKENTYPE.ATTR
 
     def resolve(self, node, text, layer, **kwargs):
+        """Resolve the tokens in text.
+
+        :param kwargs: passed on to a registered token's resolve. With
+            find_files=False, file tokens are left as they are: finding a
+            file can search every layer's older paths on disk, which costs
+            far more than the rest, and where only the shape of the value
+            matters, as for its type, the path found makes no difference.
+        """
         text = str(text)
         resolved = text
+        find_files = kwargs.get('find_files', True)
         for token in tokens.get_standalone_tokens(text):
             token_content = tokens.get_token_content(token)
+            if (not find_files and
+                    token_content.startswith(TOKENTYPE.FILE.prefix)):
+                continue
             token_type = Stage.determine_token_type(token_content)
             rep = "BADRESOLVE"
             if token_type:
@@ -2935,21 +2994,26 @@ class Stage:
         actual compute.
         :return: code
         """
+        path = layer.get_node_path(node)
+        skips = ()
+        starts = None
         if custom_code:
             func_lines = custom_code
             code_lines = func_lines.split("\n")
         else:
-            resolved = DATA_STATE.RESOLVED
-            code_lines = self.get_node_code_lines(
-                node=node, layer=layer, data_state=resolved
-            )
+            code_lines, starts = self._resolved_code_lines(node, layer)
             # Ensures the compute complies and executes with correct line
             # numbers even if the compute is/startswith huge comment.
             line_zero = ["# Blank Line"]
             func_lines = "\n".join(line_zero + code_lines)
-        path = layer.get_node_path(node)
+            skips = _compiled_skip_lines(layer, path, starts, len(code_lines))
         try:
-            _code = compile(func_lines, path, "exec")
+            if skips:
+                _code, skipped = line_skips.compile_skipping(func_lines, skips,
+                                                             path)
+                _log_skipped_lines(path, skipped, starts)
+            else:
+                _code = compile(func_lines, path, "exec")
         except SyntaxError as err:
             # 2to3 check these tuples
             lineno = err.lineno - 1
@@ -2960,6 +3024,10 @@ class Stage:
             after_args[1] = lineno
             new_err = err_type(err.args[0], tuple(after_args))
             raise GraphSyntaxError(new_err, layer.real_path, path, lineno)
+        debugger = getattr(layer, 'debugger', None)
+        if debugger is not None and starts is not None:
+            own_skips = (getattr(layer, 'line_skips', None) or {}).get(path)
+            debugger.code_compiled(path, starts, _code, skipped=own_skips)
         return _code, code_lines
 
     def get_node_code_lines(self, node, layer, data_state=DATA_STATE.RAW):
@@ -2977,12 +3045,22 @@ class Stage:
         code_lines = getattr(node, INTERNAL_ATTRS.COMPUTE, [])
         if data_state != DATA_STATE.RESOLVED:
             return code_lines[:]
+        return self._resolved_code_lines(node, layer)[0]
+
+    def _resolved_code_lines(self, node, layer):
+        """The node's code lines resolved, and for each of its own lines the
+        index of the first resolved line it became.
+
+        :rtype: tuple(list, list)
+        """
         result_lines = []
-        for line in code_lines:
+        starts = []
+        for line in getattr(node, INTERNAL_ATTRS.COMPUTE, []):
+            starts.append(len(result_lines))
             resolved = self.resolve(node, line, layer)
             # un-escaped newlines in attr values resolve to more lines.
             result_lines += resolved.split("\n")
-        return result_lines
+        return result_lines, starts
 
     def set_node_code_lines(self, node, code_lines, comp_layer):
         node_path = get_node_path(node)
@@ -4538,15 +4616,30 @@ class Stage:
         except IndexError:
             return None
 
-    def get_node_inherited_attr_names(self, node, comp_layer):
+    def get_node_inherited_attr_names(self, node, comp_layer, known=None):
+        """The names of the attributes node has from its parent.
+
+        :param known: a dict to keep what is worked out in, passed again to
+            later lookups while the graph is unchanged, see
+            _known_attr_names
+        :rtype: list
+        """
         if not isinstance(comp_layer, CompLayer):
             logger.error("Wrong layer type supplied, must be comp layer!")
             return []
-        attrs = []
         node_path = comp_layer.get_node_path(node)
+        return list(self._known_attr_names(
+            known, 'inherited', node_path,
+            lambda known: self._inherited_attr_names(node, node_path,
+                                                     comp_layer, known)))
+
+    def _inherited_attr_names(self, node, node_path, comp_layer, known):
+        attrs = []
         s, e = comp_layer._layer_range
         layers = self._sub_layers[s:e]
-        local_attrs = get_node_local_attr_names(node_path, layers)
+        local_attrs = self._known_attr_names(
+            known, 'local', node_path,
+            lambda _: get_node_local_attr_names(node_path, layers))
         parent_path = getattr(node, INTERNAL_ATTRS.PARENT_PATH)
         parent = comp_layer.lookup(parent_path)
         if not parent:
@@ -4557,16 +4650,18 @@ class Stage:
                     break
         if not parent:
             return attrs
-        inst_attrs = self.get_node_instanced_attr_names(node, comp_layer)
-        invalid_list = self.protected_attrs + inst_attrs + local_attrs
+        inst_attrs = self.get_node_instanced_attr_names(node, comp_layer,
+                                                        known)
+        invalid = (set(self.protected_attrs) | set(inst_attrs) |
+                   set(local_attrs))
+        seen = set()
         for attr in dir(parent):
-            if attr in attrs:
-                continue
-            if attr in invalid_list:
+            if attr in seen or attr in invalid:
                 continue
             if attr.endswith(META_ATTRS._suffix):
                 continue
-            attrs += [attr]
+            attrs.append(attr)
+            seen.add(attr)
         return attrs
 
     @staticmethod
@@ -4661,7 +4756,7 @@ class Stage:
                                   use_layer=use_layer)
 
     def execute_nodes(self, node_paths, layer, parameters=None,
-                      use_layer=False):
+                      use_layer=False, line_skips=None, debugger=None):
         """Execute nodes at given `node_paths` using given `layer`. Returns
         runtime layer object that if passed as layer argument to successive
         calls will "continue" execution with the same cached values.
@@ -4681,6 +4776,13 @@ class Stage:
             Left False, layer is left as it is, and the run is in a new
             comp of the stage as it is now.
         :type use_layer: bool
+        :param line_skips: Optional dict of {node path: [line, ...]}, the
+        lines of each node's own code to leave out, counted from 1, see
+        nxt.line_skips. Given, it replaces those of the runtime layer.
+        :type line_skips: dict
+        :param debugger: Optional, stops the code at line breakpoints. Given,
+        it replaces the runtime layer's.
+        :type debugger: nxt.debugger.LineDebugger
         :raises ValueError: When layer argument has invalid value;
         GraphError: For any exception raised by a node's compute.
         :return: Runtime CompLayer that can be used for continued execution.
@@ -4697,11 +4799,18 @@ class Stage:
                 dup_comp = layer
             else:
                 dup_comp = self.build_stage(layer.layer_idx())
-            runtime_layer = self.setup_runtime_layer(dup_comp, parameters=parameters)
+            runtime_layer = self.setup_runtime_layer(dup_comp,
+                                                     parameters=parameters,
+                                                     line_skips=line_skips,
+                                                     debugger=debugger)
         else:
             runtime_layer = layer
             if parameters:
                 self.set_runtime_parameters(parameters, runtime_layer)
+            if line_skips is not None:
+                runtime_layer.line_skips = line_skips
+            if debugger is not None:
+                runtime_layer.debugger = debugger
         exit_exception = None
         exit_type = None
         for path in node_paths:
@@ -4860,12 +4969,18 @@ class Stage:
                 )
             setattr(node, attr_name, str(value))
 
-    def setup_runtime_layer(self, comp_layer=None, parameters=None):
+    def setup_runtime_layer(self, comp_layer=None, parameters=None,
+                            line_skips=None, debugger=None):
         """Modifies given CompLayer for runtime use. If no comp layer is given
         the runtime layer is generated using all of the stage's sub_layers.
         :param comp_layer: CompLayer
         :param parameters: Optional dict of {'/node.attr': value} to be
         applied before layer node is executed.
+        :param line_skips: Optional dict of {node path: [line, ...]}, the
+        lines of code to leave out, see Stage.execute_nodes. The world
+        node's are left out of its code run here.
+        :param debugger: Optional nxt.debugger.LineDebugger, see
+        Stage.execute_nodes. It stops the world node's code too.
         :return: A runtime CompLayer
         :rtype: CompLayer
         """
@@ -4899,6 +5014,8 @@ class Stage:
         # Set parameter overloads
         if parameters:
             self.set_runtime_parameters(parameters, runtime_layer)
+        runtime_layer.line_skips = line_skips or {}
+        runtime_layer.debugger = debugger
 
         def execute(paths=(), start=None, parameters=None):
             if (
@@ -4930,7 +5047,11 @@ class Stage:
         _code, lines = self.get_node_code(layer_node, runtime_layer)
         runtime_layer._console.node_path = nxt_path.WORLD
         runtime_layer._console.running_lines = lines
-        runtime_layer._console.runcode(_code)
+        try:
+            with _tracing(runtime_layer):
+                runtime_layer._console.runcode(_code)
+        except line_debugger.Stopped as e:
+            raise ExitGraph(str(e))
         runtime_layer.cache_layer.add_node(nxt_path.WORLD, layer_node)
         return runtime_layer
 
@@ -5030,7 +5151,11 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
     runtime_layer.running = True
     exit_exception = None
     try:
-        console.runcode(_code)
+        if custom_code:
+            console.runcode(_code)
+        else:
+            with _tracing(runtime_layer):
+                console.runcode(_code)
     except GraphError:
         if not console.run_as_global:
             clean_globals(lines, good_keys, console.globals)
@@ -5039,9 +5164,17 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
     except (ExitNode, ExitGraph) as e:
         exit_exception = e
         pass
+    except line_debugger.Stopped as e:
+        # Stopped at a line: what the node had set is kept, as when it exits
+        # the graph itself.
+        exit_exception = ExitGraph(str(e))
     runtime_layer.running = False
     if not console.run_as_global:
         clean_globals(lines, good_keys, console.globals)
+    # What code changed, for saving a build state, see nxt.build_state.
+    code_set = getattr(runtime_layer, 'code_set_attrs', None)
+    if code_set is None:
+        code_set = runtime_layer.code_set_attrs = {}
     for attr_name, pre_run_val in pre_run_cache.items():
         post_run_val = getattr(frame_node, attr_name)
         if pre_run_val is post_run_val or pre_run_val == post_run_val:
@@ -5049,9 +5182,51 @@ def run(runtime_layer, stage=None, rt_node=None, custom_code=None):
         # Push only changed values back to rt_node, which represents
         # what is inherited by children/instances
         setattr(rt_node, attr_name, post_run_val)
+        code_set.setdefault(rt_path, set()).add(attr_name)
     if exit_exception:
         raise exit_exception
     return console.globals
+
+
+def _tracing(runtime_layer):
+    """Where the runtime layer's debugger, if it has one, stops code at
+    its line breakpoints, see nxt.debugger."""
+    debugger = getattr(runtime_layer, 'debugger', None)
+    if debugger is None:
+        return contextlib.nullcontext()
+    return debugger.tracing()
+
+
+def _compiled_skip_lines(layer, node_path, starts, resolved_count):
+    """The lines of a node's compiled code its line skip points leave out.
+
+    The skip points are by the node's own lines, counted from 1, see
+    Stage.execute_nodes. A line whose values resolved to several lines
+    leaves them all out. The compiled code has a blank line first.
+
+    :rtype: list
+    """
+    wanted = (getattr(layer, 'line_skips', None) or {}).get(node_path)
+    if not wanted:
+        return []
+    lines = []
+    for line in wanted:
+        if not 1 <= line <= len(starts):
+            continue
+        first = starts[line - 1]
+        last = starts[line] if line < len(starts) else resolved_count
+        lines += [idx + 2 for idx in range(first, last)]
+    return lines
+
+
+def _log_skipped_lines(node_path, compiled_lines, starts):
+    """Says which of the node's own lines were left out."""
+    if not compiled_lines:
+        return
+    own = sorted({bisect.bisect_right(starts, line - 2)
+                  for line in compiled_lines})
+    logger.execinfo('Line skip points leave out line(s) {} of {}'.format(
+        ', '.join(str(line) for line in own), node_path), links=[node_path])
 
 
 def _attr_owner(node, attr):
