@@ -1,6 +1,8 @@
 """The native speedups give exactly what their Python twins give."""
 import random
+import sys
 import unittest
+from unittest import mock
 
 from nxt import native, tokens
 
@@ -65,9 +67,21 @@ class Loader(unittest.TestCase):
         if os.environ.get(native.NO_NATIVE_ENV_VAR, '').strip() not in (
                 '', '0'):
             self.skipTest('turned off')
+        if sys.version_info < native.OLDEST_PYTHON:
+            self.skipTest('Python older than the builds')
         lib = native._load()
         self.assertIsNotNone(lib, 'the native build here did not load')
         self.assertEqual(comp_plan.NATIVE_VERSION, lib.VERSION)
+
+    def test_an_older_python_does_not_try_it(self):
+        # Maya 2022's Python 3.7 crashes loading it, past any fallback.
+        older = (native.OLDEST_PYTHON[0], native.OLDEST_PYTHON[1] - 1)
+        with mock.patch.object(native.sys, 'version_info', older + (0,)),                 mock.patch.object(native.importlib.util,
+                                  'module_from_spec') as load:
+            self.assertIsNone(native._load())
+        load.assert_not_called()
+        self.assertIn('3.10', native.load_error)
+        native.load_error = None
 
     def test_platform_tag_names_a_bin_folder(self):
         tag = native.platform_tag()
