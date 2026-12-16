@@ -631,7 +631,8 @@ class Plan(object):
     def log(self, level, *args, **kwargs):
         self.logs.append((level, args, kwargs))
 
-    def discover_proxies(self, node_path, comp_node, namespace=None):
+    def discover_proxies(self, node_path, comp_node, namespace=None,
+                         retargeted=None):
         to_do = []
         if not namespace:
             namespace = nxt_path.str_path_to_node_namespace(node_path)
@@ -674,6 +675,9 @@ class Plan(object):
                 if ex_inst_path != '':
                     self.setattr(target, INTERNAL_ATTRS.INSTANCE_PATH,
                                  child_src_path)
+                    if (retargeted is not None and
+                            ex_inst_path != child_src_path):
+                        retargeted.add((tgt_path, child_src_path))
             else:
                 to_do += [(target_ns, child_src_path, tgt_path)]
         to_do.sort(key=lambda item: len(item[0]))
@@ -780,8 +784,14 @@ class Plan(object):
         proxy_count = 0
         loops = 0
         implied_proxies = []
-        while node_count != new_node_count:
+        # Nodes given an instance path need another pass, see
+        # Stage.comp_proxies.
+        retargeted = set()
+        retargeted_count = -1
+        while (node_count != new_node_count or
+               len(retargeted) != retargeted_count):
             new_node_count = node_count
+            retargeted_count = len(retargeted)
             loops += 1
             added = 0
             to_do = []
@@ -790,7 +800,8 @@ class Plan(object):
                 node_path = self.get_node_path(comp_node)
                 namespace = nxt_path.str_path_to_node_namespace(node_path)
                 to_do += self.discover_proxies(node_path, comp_node,
-                                               namespace=namespace)
+                                               namespace=namespace,
+                                               retargeted=retargeted)
             for new_tgt_ns, new_source_path, new_tgt_path in to_do:
                 new = self.create_instance_node(new_source_path, new_tgt_path,
                                                 new_tgt_ns)
@@ -1018,7 +1029,7 @@ ENGINE_ENV_VAR = 'NXT_COMP_ENGINE'
 DEFAULT_ENGINE = 'native'
 # The native module's VERSION that composites as this file does. An older
 # build, left in place by an update, is not used.
-NATIVE_VERSION = 4
+NATIVE_VERSION = 5
 
 # The attrs the native plan knows, in INTERNAL_ATTRS.ALL order, then the
 # source metas of the tracked ones. native/src/comp.rs numbers them so.

@@ -3712,7 +3712,9 @@ class Stage:
             )
         return proxy_map
 
-    def discover_proxies(self, node_path, comp_node, comp_layer, namespace=None):
+    def discover_proxies(
+        self, node_path, comp_node, comp_layer, namespace=None, retargeted=None
+    ):
         """Given a node and the current comp layer this function will return
         a multi list of proxy nodes that need to be created. Its called
         discover because it must be called many times as we discover nodes
@@ -3722,6 +3724,9 @@ class Stage:
         :param node_path: String of node path
         :param comp_node: NxtCompNode
         :param comp_layer: CompLayer
+        :param retargeted: Set that (path, instance path) is added to for each
+        node that exists already and is given an instance path here. Those
+        nodes may need proxies of their own.
         :return: sorted list of tuples [(target_ns, src_path, tgt_path)]
         """
         to_do = []
@@ -3778,6 +3783,8 @@ class Stage:
                 ex_inst_path = getattr(target, INTERNAL_ATTRS.INSTANCE_PATH, None)
                 if ex_inst_path != "":
                     setattr(target, INTERNAL_ATTRS.INSTANCE_PATH, inst_child_src_path)
+                    if retargeted is not None and ex_inst_path != inst_child_src_path:
+                        retargeted.add((tgt_path, inst_child_src_path))
             else:
                 to_do += [(target_ns, inst_child_src_path, tgt_path)]
         sort_multidimensional_list(to_do, 0)
@@ -3792,9 +3799,16 @@ class Stage:
         proxy_count = 0
         loops = 0
         implied_proxies = []
+        # A node localized under an instance is given its instance path while
+        # proxies are discovered, maybe after its own turn. Its children are
+        # only found by another pass, even if this one adds no nodes. Each is
+        # counted once, a broken instance cycle is given its path every pass.
+        retargeted = set()
+        retargeted_count = -1
         # Create all the proxy nodes called for by instance paths
-        while node_count != new_node_count:
+        while node_count != new_node_count or len(retargeted) != retargeted_count:
             new_node_count = node_count
+            retargeted_count = len(retargeted)
             loops += 1
             added_inst_count = 0
             to_do = []
@@ -3804,7 +3818,11 @@ class Stage:
                 node_path = comp_layer.get_node_path(comp_node)
                 namespace = nxt_path.str_path_to_node_namespace(node_path)
                 to_do += self.discover_proxies(
-                    node_path, comp_node, comp_layer, namespace=namespace
+                    node_path,
+                    comp_node,
+                    comp_layer,
+                    namespace=namespace,
+                    retargeted=retargeted,
                 )
             # Create and add new proxy nodes to the comp layer
             for (

@@ -1560,7 +1560,8 @@ impl Plan {
         Ok(Some(real))
     }
 
-    fn discover_proxies(&mut self, node_path: &S, node: Cid, namespace: &SL)
+    fn discover_proxies(&mut self, node_path: &S, node: Cid, namespace: &SL,
+                        retargeted: &mut HashSet<(S, S)>)
         -> Res<Vec<(SL, S, S)>> {
         let mut to_do = Vec::new();
         let real = match self.checked_instance(node_path, node)? {
@@ -1585,6 +1586,9 @@ impl Plan {
                     let ex = self.get(Some(found), INSTANCE)?;
                     if !ex.eq_str("") {
                         self.set(found, INSTANCE, Val::Str(child_src.clone()))?;
+                        if !ex.eq_str(&child_src) {
+                            retargeted.insert((tgt_path, child_src.clone()));
+                        }
                     }
                 }
                 None => to_do.push((SL::new(target), child_src.clone(), tgt_path)),
@@ -1716,8 +1720,13 @@ impl Plan {
         let mut proxy_count: i64 = 0;
         let mut loops = 0;
         let mut implied_proxies: Vec<(Option<Cid>, S, SL)> = Vec::new();
-        while node_count != new_node_count {
+        // Nodes given an instance path need another pass, see
+        // Stage.comp_proxies.
+        let mut retargeted: HashSet<(S, S)> = HashSet::new();
+        let mut retargeted_count = usize::MAX;
+        while node_count != new_node_count || retargeted.len() != retargeted_count {
             new_node_count = node_count;
+            retargeted_count = retargeted.len();
             loops += 1;
             let mut added = 0;
             let mut to_do = Vec::new();
@@ -1726,7 +1735,8 @@ impl Plan {
             for node in deep {
                 let path = self.node_path(node)?;
                 let ns = SL::new(str_path_to_ns(&path));
-                to_do.extend(timed!(self, "discover_proxies", self.discover_proxies(&path, node, &ns))?);
+                to_do.extend(timed!(self, "discover_proxies",
+                                    self.discover_proxies(&path, node, &ns, &mut retargeted))?);
             }
             for (tgt_ns, src_path, tgt_path) in to_do {
                 let new = timed!(self, "create_instance_node",
