@@ -179,6 +179,8 @@ class Stage:
         # Inferred historical comps, see infer_lower_comp. Dropped whenever
         # the stage is re-comped or a graph starts running.
         self._inferred_comp_cache = {}
+        # Instance divergences already logged, so each is told once a run.
+        self._reported_divergences = set()
         self._sub_layers = []
         self._active_sub_layers = []
         self._filepath = layer_data.get("_filepath", "untitled.nxt")
@@ -2695,11 +2697,14 @@ class Stage:
                 cache[cache_key] = None
             return None
         is_proxy = getattr(comp_node, INTERNAL_ATTRS.PROXY)
-        is_divergent = self._check_if_inst_diverges(path, comp_layer, active_layers)
-        if is_divergent:
+        divergence = self._check_if_inst_diverges(path, comp_layer,
+                                                  active_layers)
+        if divergence and divergence not in self._reported_divergences:
+            self._reported_divergences.add(divergence)
             logger.warning(
-                "Divergent instance detected, historical values "
-                "may yield un-expected results!"
+                '"{}" instance diverges from "{}" to "{}" on "{}", '
+                "historical values may yield unexpected results".format(
+                    *divergence)
             )
         specs = self.get_specs_at_path(path, active_layers)
         dummy_spec = SpecNode.new(
@@ -2807,13 +2812,15 @@ class Stage:
 
     @staticmethod
     def _check_if_inst_diverges(path, comp_layer, active_layers):
-        """Returns True or False depending if the historical instance the
-        given path changes. Meaning if a lower layer has a different instance
-        path this method would return True.
+        """Finds whether a lower layer gives the given path, or one of its
+        ancestors, a different instance than the comp has. Paths saved
+        relative are expanded first, so "../left" is no divergence from the
+        node it names.
         :param path: String of node path
         :param comp_layer: CompLayer
         :param active_layers: List of active spec layers
-        :return: bool
+        :return: (node path, comp instance, layer instance, layer path) of
+        the first divergence, or None
         """
         # TODO: If in the future we find that we must support this kind of
         #  behavior in file fallbacks or anything else we must work out a way
@@ -2837,20 +2844,19 @@ class Stage:
                     comp_has_op = has_opinion(comp_inst_path)
                     ancestor_has_op = has_opinion(ancestor_inst_path)
                     has_op = comp_has_op and ancestor_has_op
-                    if comp_inst_path != ancestor_inst_path and has_op:
+                    # A layer may save the path relative ("../left") where
+                    # the comp holds it expanded; only a different node is
+                    # a divergence.
+                    _expand = nxt_path.expand_relative_node_path
+                    diverges = has_op and (
+                        _expand(comp_inst_path, ancestor_path)
+                        != _expand(ancestor_inst_path, ancestor_path)
+                    )
+                    if diverges:
                         src_layer = getattr(ancestor, INTERNAL_ATTRS.SOURCE_LAYER)
-                        logger.debug(
-                            '"{}" instance diverges \n'
-                            'from "{}" to "{}" \n'
-                            'on "{}"'.format(
-                                ancestor_path,
-                                comp_inst_path,
-                                ancestor_inst_path,
-                                src_layer,
-                            )
-                        )
-                        return True
-        return False
+                        return (ancestor_path, comp_inst_path,
+                                ancestor_inst_path, src_layer)
+        return None
 
     @staticmethod
     def get_specs_at_path(node_path, layers):
@@ -3324,6 +3330,7 @@ class Stage:
             )
         build_start_time = time.time()
         self._inferred_comp_cache = {}
+        self._reported_divergences = set()
         sub_layer_count = len(self._sub_layers)
         comp_layer = CompLayer()
         comp_layer.uid = nxt_uuid(from_idx + sub_layer_count)
@@ -4813,6 +4820,8 @@ class Stage:
         nxt_path.clear_file_expand_cache()
         self._inferred_comp_cache = {}
         if not layer.runtime:
+            # A new run, not one carrying on: tell its divergences afresh.
+            self._reported_divergences = set()
             if use_layer:
                 dup_comp = layer
             else:
