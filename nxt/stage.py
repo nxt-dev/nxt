@@ -10,6 +10,7 @@ import sys
 import time
 import types
 import traceback
+import ast
 from ast import literal_eval
 from collections import OrderedDict
 
@@ -5284,11 +5285,55 @@ def clean_globals(code_lines, good_keys, global_dict):
         global_dict.pop(bad_key)
 
 
+#: What a value's numbers can be worked out with, see eval_literal.
+_LITERAL_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod,
+                ast.UAdd, ast.USub)
+#: The parts of a literal, and of the arithmetic in one.
+_LITERAL_NODES = tuple(getattr(ast, name) for name in (
+    'Expression', 'Constant', 'Num', 'Str', 'Bytes', 'NameConstant',
+    'List', 'Tuple', 'Set', 'Dict', 'Load', 'BinOp', 'UnaryOp')
+    if hasattr(ast, name)) + _LITERAL_OPS
+#: The types of value a list's items are kept in.
+CONTAINER_TYPES = (list, tuple, set, dict)
+
+
+def eval_literal(text):
+    """The value text is: what literal_eval reads, or a literal with
+    arithmetic of numbers in it, such as (-90 * -1, 0, 0), which is what
+    (-90 * ${side_multiplier}, 0, 0) resolves to. Nothing else is run:
+    no names, calls or powers.
+
+    :raises: ValueError, SyntaxError or TypeError when text is neither
+    """
+    try:
+        return literal_eval(text)
+    except (ValueError, SyntaxError, TypeError):
+        if not isinstance(text, str):
+            raise
+    tree = ast.parse(text.strip(), mode='eval')
+    for node in ast.walk(tree):
+        if not isinstance(node, _LITERAL_NODES):
+            raise ValueError('Not a literal: ' + text)
+    try:
+        return eval(compile(tree, '<literal>', 'eval'), {'__builtins__': {}})
+    except (ArithmeticError, TypeError) as err:
+        raise ValueError('{}: {}'.format(err, text))
+
+
 def determine_nxt_type(value):
     try:
         type_name = type(literal_eval(value)).__name__
-    except (ValueError, NameError, SyntaxError):
+    except (ValueError, NameError, SyntaxError, TypeError):
         type_name = "raw"
+        # A list, tuple, set or dict with numbers worked out in it is one
+        # still, read as one where its tokens resolve to numbers.
+        try:
+            real = eval_literal(value)
+        except (ValueError, SyntaxError, TypeError):
+            pass
+        else:
+            if isinstance(real, CONTAINER_TYPES):
+                type_name = type(real).__name__
     return type_name
 
 
