@@ -39,6 +39,15 @@ read before plugins load, so a plugin sees what they set. NXT_USER_DIR,
 NXT_SITE_DIR and NXT_ENV_FILES decide which files are read, so a file that
 sets one of them is logged and the variable is passed over.
 
+A graph can bring a file of its own, when NXT_GRAPH_ENV_FILE is set to 1
+(it is off otherwise, as a file beside a graph from anywhere could set
+PYTHONPATH): when a graph is loaded, the first `nxt_env.json` found in its
+folder or a folder above it is read too. Only for a graph a session loads,
+not for a layer it references or a sub-graph it runs. It comes after
+everything else and after start-up, so it only sets variables that nothing
+has set yet, and it never changes one that is set: the first graph loaded
+has the say, and what an open graph resolved stays as it was.
+
 A `$NAME` that is not set is left in the value as written, and logged with
 the file and the variable it is in. Names are matched the way the
 environment matches them: ignoring case on Windows, exactly elsewhere.
@@ -59,6 +68,11 @@ logger = logging.getLogger(__name__)
 ENV_FILES_ENV_VAR = 'NXT_ENV_FILES'
 FILE_DIR_VAR = 'NXT_ENV_FILE_DIR'
 ENV_FILE_NAME = 'env.json'
+#: The file looked for beside a graph and in the folders above it.
+GRAPH_ENV_FILE_NAME = 'nxt_env.json'
+#: Set to anything but 0 or nothing, graphs bring their nxt_env.json. It
+#: can be set in an env file read at start-up, the user's for one.
+GRAPH_ENV_VAR = 'NXT_GRAPH_ENV_FILE'
 FORMAT_VERSION = 1
 USER_ENV_FILE = os.path.join(USER_CONFIG_DIR, ENV_FILE_NAME)
 SITE_ENV_FILE = os.path.join(SITE_CONFIG_DIR, ENV_FILE_NAME)
@@ -89,6 +103,10 @@ _applied = {}
 #: The names the env files declare, in the order read, whether or not nxt
 #: was the one to set them.
 _declared = []
+
+#: The names the env files beside graphs declare, see apply_beside. Kept
+#: apart, as _declared is made anew each time the start files are applied.
+_declared_beside = []
 
 
 class EnvFileError(ValueError):
@@ -369,6 +387,37 @@ def read_files(paths=None, problems=None):
     return loaded
 
 
+def _file_variables(paths, problems):
+    """Each variable the env files set, in the order they apply, passing
+    over the ones that decide which files are read.
+
+    :return: (EnvFile, name) pairs
+    """
+    refused = set(_key(name) for name in NOT_FROM_A_FILE)
+    for env_file in read_files(paths, problems):
+        for name in env_file.variables:
+            if _key(name) in refused:
+                logger.warning('{}: {} cannot be set from an env file, it '
+                               'decides which env files are read. Set it '
+                               'before nxt starts.'.format(env_file.path,
+                                                           name))
+                continue
+            yield env_file, name
+
+
+def _resolved(env_file, name):
+    """A variable's value, saying which variables it uses are not set."""
+    unset = []
+    value = env_file.resolve(name, unset)
+    _warn_unset(env_file, unset, name)
+    return value
+
+
+def _log_problems(problems):
+    for path, message in problems:
+        logger.warning('Env file skipped: {} ({})'.format(path, message))
+
+
 def apply(paths=None):
     """Set the variables the env files hold.
 
@@ -387,41 +436,153 @@ def apply(paths=None):
     problems = []
     result = OrderedDict()
     declared = set()
-    refused = set(_key(name) for name in NOT_FROM_A_FILE)
     del _declared[:]
-    for env_file in read_files(paths, problems):
-        for name in env_file.variables:
-            key = _key(name)
-            if key in refused:
-                logger.warning('{}: {} cannot be set from an env file, it '
-                               'decides which env files are read. Set it '
-                               'before nxt starts.'.format(env_file.path,
-                                                           name))
-                continue
-            if key not in declared:
-                declared.add(key)
-                _declared.append(name)
-            ours = key in applied and environ.get(name) == applied[key]
-            if name in environ and not ours and key not in result:
-                logger.debug('{} is already set, {} does not change it'
-                             ''.format(name, env_file.path))
-                continue
-            unset = []
-            value = env_file.resolve(name, unset)
-            _warn_unset(env_file, unset, name)
-            environ[name] = value
-            applied[key] = value
-            result.pop(key, None)
-            result[key] = (value, env_file.path)
+    for env_file, name in _file_variables(paths, problems):
+        key = _key(name)
+        if key not in declared:
+            declared.add(key)
+            _declared.append(name)
+        ours = key in applied and environ.get(name) == applied[key]
+        if name in environ and not ours and key not in result:
+            logger.debug('{} is already set, {} does not change it'
+                         ''.format(name, env_file.path))
+            continue
+        value = _resolved(env_file, name)
+        environ[name] = value
+        applied[key] = value
+        result.pop(key, None)
+        result[key] = (value, env_file.path)
     for key in list(applied):
         if key in result:
             continue
         if environ.get(key) == applied[key]:
             del environ[key]
         del applied[key]
-    for path, message in problems:
-        logger.warning('Env file skipped: {} ({})'.format(path, message))
+    _log_problems(problems)
     return result, problems
+
+
+def graph_env_files_on():
+    """Whether graphs bring their nxt_env.json, see GRAPH_ENV_VAR.
+
+    :rtype: bool
+    """
+    return os.environ.get(GRAPH_ENV_VAR, '').strip() not in ('', '0')
+
+
+def find_beside(graph_path):
+    """The env file a graph brings: the first nxt_env.json in its folder
+    or a folder above it.
+
+    :param graph_path: path of a graph file, existing or not
+    :return: the file's path, or None
+    :rtype: str or None
+    """
+    folder = os.path.dirname(os.path.abspath(graph_path))
+    while True:
+        candidate = os.path.join(folder, GRAPH_ENV_FILE_NAME)
+        if os.path.isfile(candidate):
+            return candidate
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+
+
+def apply_beside(graph_path):
+    """Set the variables of the env file a graph brings, see find_beside,
+    that are not set yet. One that is set, by whoever, is left as it is.
+    Nothing is done unless graph_env_files_on().
+
+    Never raises: a graph must load whatever is wrong with the file.
+
+    :param graph_path: path of the graph being loaded
+    :return: the env file's path or None, and {name: value} of what was set
+    :rtype: (str or None, OrderedDict)
+    """
+    done = OrderedDict()
+    if not graph_env_files_on():
+        return None, done
+    try:
+        path = find_beside(graph_path)
+        if path is None:
+            return None, done
+        problems = []
+        left = []
+        for env_file, name in _file_variables([path], problems):
+            if name not in _declared_beside:
+                _declared_beside.append(name)
+            if name in os.environ:
+                if name not in done and name not in left:
+                    left.append(name)
+                continue
+            value = _resolved(env_file, name)
+            os.environ[name] = value
+            done[name] = value
+        _log_problems(problems)
+        if done:
+            logger.info('{} set {}'.format(path, ', '.join(done)))
+        if left:
+            logger.debug('{}: already set and left alone: {}'.format(
+                path, ', '.join(left)))
+        return path, done
+    except Exception:
+        logger.exception('Could not apply the env file beside {}'.format(
+            graph_path))
+        return None, done
+
+
+def apply_given(paths=(), assignments=()):
+    """Take what a command line gave for this run: more env files, and
+    variables written as NAME=value.
+
+    The files are added to the end of NXT_ENV_FILES, so they are read after
+    every other file and have the last word among files. A variable given
+    here is set as if the shell had set it: no file changes it. On Windows
+    a variable given no value, NAME=, is not passed on to a process started
+    from this one, as the system has no empty variables.
+
+    This runs after nxt is imported, so what a plugin read while it loaded
+    is from before.
+
+    Nothing is set when anything given is refused.
+
+    :param paths: env files, relative ones to the working directory
+    :param assignments: 'NAME=value' strings
+    :raises EnvFileError: for an assignment that is not NAME=value, and
+        for a file that is missing or cannot be read: asked for by name,
+        it is not skipped as a listed one is
+    :return: what apply() returns
+    :rtype: (OrderedDict, list)
+    """
+    for path in paths:
+        if not os.path.isfile(path):
+            raise EnvFileError('{} does not exist'.format(path))
+        try:
+            EnvFile.load(path)
+        except OSError as error:
+            raise EnvFileError(str(error))
+    pairs = []
+    for assignment in assignments:
+        name, equals, value = assignment.partition('=')
+        name = name.strip()
+        if not equals or not re.match(_NAME + '$', name):
+            raise EnvFileError('"{}" is not NAME=value'.format(assignment))
+        pairs.append((name, value))
+    for name, value in pairs:
+        os.environ[name] = value
+        # Not a value a file gave any more, so apply leaves it alone.
+        _applied.pop(_key(name), None)
+    if paths:
+        given = [os.path.abspath(path) for path in paths]
+        # One that was listed already moves to the end, where it is given.
+        last = set(_identity(path) for path in given)
+        listed = [path for path in
+                  os.environ.get(ENV_FILES_ENV_VAR, '').split(os.pathsep)
+                  if path.strip() and _identity(path.strip()) not in last]
+        listed.extend(given)
+        os.environ[ENV_FILES_ENV_VAR] = os.pathsep.join(listed)
+    return apply()
 
 
 def variable_compact(filepath):
@@ -444,7 +605,7 @@ def variable_compact(filepath):
     from .nxt_io import relative_path_under
     best = ''
     best_depth = -1
-    for name in _declared:
+    for name in _declared + _declared_beside:
         folder = os.environ.get(name, '')
         if not folder or os.pathsep in folder or not os.path.isdir(folder):
             continue

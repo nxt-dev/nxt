@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 NO_NATIVE_ENV_VAR = 'NXT_NO_NATIVE'
 MODULE_NAME = '_nxt_native'
 BIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_bin')
+#: The oldest Python the builds are made for, see the stable ABI above.
+OLDEST_PYTHON = (3, 10)
 #: Why the build for this OS did not load, or None, for nxt --version.
 load_error = None
 
@@ -49,6 +51,11 @@ def platform_tag():
 def _load():
     global load_error
     if os.environ.get(NO_NATIVE_ENV_VAR, '').strip() not in ('', '0'):
+        return None
+    if sys.version_info < OLDEST_PYTHON:
+        # An older Python can crash loading it, as Maya 2022's 3.7 does,
+        # rather than raise, so it is not tried.
+        load_error = 'Built for Python {}.{} and up'.format(*OLDEST_PYTHON)
         return None
     tag = platform_tag()
     if not tag:
